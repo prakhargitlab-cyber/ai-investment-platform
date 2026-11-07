@@ -2058,28 +2058,98 @@ function Get-DeploymentInventory {
 # REJECT rule exist on the node hosting this exact research pod, AND its
 # packet counter increases during the probe. This is corroborating evidence,
 # not per-connection attribution; require a frozen caller set. No generic exit-code-1 bypass.
-function Get-VerifiedResearchRejectCounter {
+function Get-DeploymentResearchEnforcementState {
+    # ONE atomic 'iptables-save -c' snapshot carries the rule text AND the packet
+    # counters, so a counter is always bound to the exact chain/rule instance it
+    # was read from. kube-router embeds a per-sync version in its chain names
+    # (hash of namespace + name + version), so a reconciliation replaces the
+    # chains and restarts their counters; a counter is therefore only comparable
+    # with another counter from the same Fingerprint.
     param($Gate)
     if (-not $Gate -or $Gate.PodIP -notmatch '^10\.42\.\d+\.\d+$') { throw 'Invalid isolated research pod address' }
     $pod = Invoke-DeploymentKubectl @('get','pod',$Gate.ResearchPod,'-o','json') | ConvertFrom-Json
     if ($pod.metadata.uid -ne $Gate.ResearchUID -or $pod.status.podIP -ne $Gate.PodIP) { throw 'Research pod identity drift' }
     $node = [string]$pod.spec.nodeName
     if ($node -notmatch '^k3d-ai-investment-dev-(agent-[0-9]+|server-0)$') { throw 'Unexpected research node' }
-    $saved = Invoke-DeploymentNativeCommand docker @('exec',$node,'iptables-save','-t','filter')
+    $saved = Invoke-DeploymentNativeCommand docker @('exec',$node,'iptables-save','-c','-t','filter')
     if ($saved.ExitCode -ne 0) { throw 'Cannot verify node firewall' }
+    $rules = @()
+    $declared = @()
+    foreach ($line in ([string]$saved.StdOut -split "`r?`n")) {
+        if ($line -cmatch '^:(\S+) ') { $declared += $Matches[1]; continue }
+        if ($line -cmatch '^(?:\[(\d+):\d+\]\s+)?-A (\S+) (.*?)\s*$') {
+            $packets = $null
+            if ($null -ne $Matches[1] -and $Matches[1] -ne '') { $packets = [long]$Matches[1] }
+            $rules += ,@{ Chain = $Matches[2]; Text = $Matches[3]; Packets = $packets }
+        }
+    }
     $ip = [regex]::Escape($Gate.PodIP)
-    $podJumps = @($saved.StdOut -split "`n" | Where-Object { $_ -match "^-A KUBE-ROUTER-FORWARD -d $ip/32 .* -j (KUBE-POD-FW-[A-Z0-9]+)" })
-    if ($podJumps.Count -lt 1) { throw 'Research firewall routing chain absent' }
-    $null = $podJumps[0] -match '-j (KUBE-POD-FW-[A-Z0-9]+)'
-    $chain = $Matches[1]
-    $jump = @($saved.StdOut -split "`n" | Where-Object { $_ -match "^-A $chain -d $ip/32 .*research-bootstrap-isolation.* -j KUBE-NWPLCY-[A-Z0-9]+" })
-    if ($jump.Count -ne 1) { throw 'Isolation policy firewall jump missing' }
-    if (-not ($saved.StdOut -split "`n" | Where-Object { $_ -match "^-A $chain .* -j REJECT --reject-with icmp-port-unreachable" })) { throw 'Expected kube-router reject rule absent' }
-    $counterResult = Invoke-DeploymentNativeCommand docker @('exec',$node,'iptables','-t','filter','-L',$chain,'-n','-v','-x')
-    if ($counterResult.ExitCode -ne 0) { throw 'Cannot inspect firewall packet counter' }
-    $reject = @($counterResult.StdOut -split "`n" | Where-Object { $_ -match '^\s*(\d+)\s+\d+\s+REJECT\s+' })
-    if ($reject.Count -ne 1 -or $reject[0] -notmatch '^\s*(\d+)\s+\d+\s+REJECT\s+') { throw 'Ambiguous reject counter' }
-    return [long]$Matches[1]
+    $jumps = @($rules | Where-Object { $_.Chain -ceq 'KUBE-ROUTER-FORWARD' -and $_.Text -cmatch "^-d $ip/32 .*-j KUBE-POD-FW-[A-Z0-9]+$" })
+    $podChains = @($jumps | ForEach-Object { [regex]::Match($_.Text,'-j (KUBE-POD-FW-[A-Z0-9]+)$').Groups[1].Value } | Sort-Object -Unique)
+    if ($podChains.Count -lt 1) { throw 'Research firewall routing chain absent' }
+    if ($podChains.Count -gt 1) { throw 'Research firewall routing chain ambiguous' }
+    $podChain = [string]$podChains[0]
+    $podRules = @($rules | Where-Object { $_.Chain -ceq $podChain })
+    $policyJumps = @($podRules | Where-Object { $_.Text -cmatch "^-d $ip/32 .*research-bootstrap-isolation.* -j KUBE-NWPLCY-[A-Z0-9]+$" })
+    if ($policyJumps.Count -ne 1) { throw 'Isolation policy firewall jump missing' }
+    $policyChain = [string][regex]::Match($policyJumps[0].Text,'-j (KUBE-NWPLCY-[A-Z0-9]+)$').Groups[1].Value
+    if ($declared -cnotcontains $podChain -or $declared -cnotcontains $policyChain) { throw 'Research firewall chain declaration missing' }
+    $rejects = @($podRules | Where-Object { $_.Text -cmatch '(^| )-j REJECT( |$)' })
+    if (@($rejects | Where-Object { $_.Text -cmatch '--reject-with icmp-port-unreachable' }).Count -lt 1) { throw 'Expected kube-router reject rule absent' }
+    if ($rejects.Count -ne 1) { throw 'Ambiguous reject counter' }
+    if ($null -eq $rejects[0].Packets) { throw 'Firewall snapshot lacks packet counters' }
+    $policyRules = @($rules | Where-Object { $_.Chain -ceq $policyChain })
+    $material = (@("node=$node","podchain=$podChain","policychain=$policyChain") +
+        @($podRules | ForEach-Object { 'P:' + $_.Text }) +
+        @($policyRules | ForEach-Object { 'N:' + $_.Text })) -join "`n"
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $fingerprint = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($material))) -replace '-','').ToLowerInvariant() } finally { $sha.Dispose() }
+    return @{ Node = $node; PodChain = $podChain; PolicyChain = $policyChain; Fingerprint = $fingerprint; Packets = [long]$rejects[0].Packets }
+}
+
+function Compare-DeploymentRejectEnforcement {
+    # Pure decision: counters are comparable only inside one rule instance.
+    param($Before,$After)
+    if ($Before.Node -cne $After.Node -or $Before.PodChain -cne $After.PodChain -or
+        $Before.PolicyChain -cne $After.PolicyChain -or $Before.Fingerprint -cne $After.Fingerprint) { return 'IdentityChanged' }
+    if ($After.Packets -lt $Before.Packets) { return 'CounterDecreased' }
+    if ($After.Packets -eq $Before.Packets) { return 'CounterUnchanged' }
+    return 'CounterIncreased'
+}
+
+function Get-DeploymentIsolationPolicyIdentity {
+    # Re-verifies the NetworkPolicy configuration and returns its identity. The
+    # UID is pinned on the gate at first sight; a different UID later in the same
+    # run means the reviewed policy was replaced and nothing it produced counts.
+    param($Gate)
+    $policies = Invoke-DeploymentKubectl @('get','networkpolicies','-o','json') | ConvertFrom-Json
+    $items = @($policies.items)
+    if ($items.Count -ne 1 -or $items[0].metadata.name -ne 'research-bootstrap-isolation') { throw 'Unexpected additive network policies' }
+    $spec = $items[0].spec
+    $ingress = Get-DeploymentOptionalProperty $spec 'ingress'
+    if (@($ingress | Where-Object { $null -ne $_ }).Count -ne 0 -or @($spec.policyTypes).Count -ne 1 -or $spec.policyTypes[0] -ne 'Ingress' -or
+        ($spec.podSelector | ConvertTo-Json -Compress -Depth 8) -ne ($Gate.Selector | ConvertTo-Json -Compress -Depth 8)) { throw 'Isolation policy drift' }
+    $uid = [string](Get-DeploymentOptionalProperty $items[0].metadata 'uid')
+    $resourceVersion = [string](Get-DeploymentOptionalProperty $items[0].metadata 'resourceVersion')
+    if (-not $uid -or -not $resourceVersion) { throw 'Isolation policy identity unavailable' }
+    if ($Gate -is [Collections.IDictionary]) {
+        if ($Gate.Contains('PolicyUid')) {
+            if ($Gate['PolicyUid'] -cne $uid) { throw 'Isolation policy identity changed (policy replaced)' }
+        } else { $Gate['PolicyUid'] = $uid }
+    }
+    return @{ Uid = $uid; ResourceVersion = $resourceVersion }
+}
+
+function Wait-DeploymentIsolationProofRetry {
+    # Short bounded pause so kube-router can finish reconciling before a retry.
+    Start-Sleep -Seconds 3
+}
+
+function Get-VerifiedResearchRejectCounter {
+    # Informational/compatibility only: a bare number is never proof. The
+    # denial proof in Invoke-IsolationProbe uses Get-DeploymentResearchEnforcementState.
+    param($Gate)
+    return [long](Get-DeploymentResearchEnforcementState $Gate).Packets
 }
 
 function Invoke-IsolationProbe {
@@ -2100,14 +2170,32 @@ function Invoke-IsolationProbe {
         }
         $caller=Invoke-DeploymentKubectl @('get','pod',$Pod,'-o','json') | ConvertFrom-Json
         if ($caller.status.phase -ne 'Running' -or -not $caller.status.podIP) { throw 'Denied probe caller unavailable' }
-        $before=Get-VerifiedResearchRejectCounter $gate
-        $result=Invoke-DeploymentNativeCommand kubectl (@('--context','k3d-ai-investment-dev','-n','ai-investment','exec',"pod/$Pod",'--','bash','-c',"echo '$encoded' | base64 -d | bash"))
-        $after=Get-VerifiedResearchRejectCounter $gate
-        $refused=($result.StdErr -match 'Connection refused' -and $result.StdErr -match 'command terminated with exit code 1|/dev/tcp/')
-        if ($result.ExitCode -ne 1 -or -not $refused -or $after -le $before) {
-            throw "Research ingress isolation REJECT proof failed: caller=$Pod target=${HostName}:$Port exit=$($result.ExitCode) refused=$refused counter=$before->$after"
+        # A REJECT counter is evidence only inside ONE firewall rule instance. Each
+        # attempt reads (policy identity, rule snapshot) before and after the probe
+        # and is judged on its own; evidence from different attempts or from
+        # different rule instances is never combined. If kube-router replaced the
+        # chains mid-probe the attempt is discarded and re-run, a bounded number
+        # of times, from a fully re-verified starting point; otherwise fail closed.
+        $maxAttempts=3
+        for($attempt=1; $attempt -le $maxAttempts; $attempt++) {
+            $policyBefore=Get-DeploymentIsolationPolicyIdentity $gate
+            $before=Get-DeploymentResearchEnforcementState $gate
+            $result=Invoke-DeploymentNativeCommand kubectl (@('--context','k3d-ai-investment-dev','-n','ai-investment','exec',"pod/$Pod",'--','bash','-c',"echo '$encoded' | base64 -d | bash"))
+            $after=Get-DeploymentResearchEnforcementState $gate
+            $policyAfter=Get-DeploymentIsolationPolicyIdentity $gate
+            if ($policyBefore.Uid -cne $policyAfter.Uid -or $policyBefore.ResourceVersion -cne $policyAfter.ResourceVersion) {
+                throw "Research isolation policy changed during REJECT proof: caller=$Pod target=${HostName}:$Port"
+            }
+            $refused=($result.StdErr -match 'Connection refused' -and $result.StdErr -match 'command terminated with exit code 1|/dev/tcp/')
+            $verdict=Compare-DeploymentRejectEnforcement $before $after
+            if ($result.ExitCode -eq 1 -and $refused -and $verdict -ceq 'CounterIncreased') { return }
+            if ($result.ExitCode -eq 1 -and $refused -and $verdict -ceq 'IdentityChanged' -and $attempt -lt $maxAttempts) {
+                Wait-DeploymentIsolationProofRetry
+                continue
+            }
+            throw "Research ingress isolation REJECT proof failed: caller=$Pod target=${HostName}:$Port exit=$($result.ExitCode) refused=$refused counter=$($before.Packets)->$($after.Packets) verdict=$verdict podchain=$($before.PodChain)->$($after.PodChain) policychain=$($before.PolicyChain)->$($after.PolicyChain) attempt=$attempt/$maxAttempts"
         }
-        return
+        throw 'REJECT proof attempts exhausted'
     }
     $out=(Invoke-DeploymentKubectl @('exec',"pod/$Pod",'--','bash','-c',"echo '$encoded' | base64 -d | bash") | Out-String).Trim()
     if ($out -notmatch '^HTTP/1\.[01] 200\b' -or $out -match 'ISOLATED') { throw 'Probe control or baseline unavailable' }
@@ -2950,6 +3038,13 @@ function Deploy-VerifiedRadarComponentsCore {
         if ($fresh.metadata.resourceVersion -ne $deployments[$name].metadata.resourceVersion) { throw 'Deployment drift during observation' }
         $patch = New-VerifiedDeploymentPatch $fresh $name $images[$name]
         $path = Join-Path $RuntimeDir "$name-$tag.patch.json"
+        if ($ResumeAuditTag -and (Test-Path -LiteralPath $path -PathType Leaf)) {
+            # Evidence of the interrupted attempt is never overwritten: keep a
+            # byte-for-byte copy under a unique name before writing the new patch.
+            $preservedPatch = Join-Path $RuntimeDir ("$name-$tag.interrupted-" + [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfffZ') + '.patch.json')
+            if (Test-Path -LiteralPath $preservedPatch) { throw 'Interrupted-attempt patch preservation target already exists' }
+            Copy-Item -LiteralPath $path -Destination $preservedPatch
+        }
         $patch | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $path -Encoding ASCII
         $patchPaths[$name] = $path
     }

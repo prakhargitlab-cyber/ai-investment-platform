@@ -185,7 +185,7 @@ Describe 'Verified deployment orchestration' {
         $ast = [System.Management.Automation.Language.Parser]::ParseFile($platformPath, [ref]$tokens, [ref]$errors)
         if ($errors.Count) { throw ($errors | Out-String) }
         $functions = @('Invoke-DeploymentCommand', 'Invoke-DeploymentKubectl', 'Get-VerifiedRegistryImage',
-            'New-VerifiedDeploymentPatch', 'Get-LocalFullEtfExecutionFlag', 'Deploy-VerifiedRadarComponents', 'Deploy-VerifiedRadarComponentsCore', 'Deploy-SelectedComponents',
+            'New-VerifiedDeploymentPatch', 'Get-LocalFullEtfExecutionFlag', 'Get-InterruptedCycleRecoveryRequest', 'Deploy-VerifiedRadarComponents', 'Deploy-VerifiedRadarComponentsCore', 'Deploy-SelectedComponents',
             'Initialize-DeploymentDiagnostics', 'Set-DeploymentPhase', 'ConvertTo-DeploymentArgument',
             'Assert-LocalPrerequisites', 'Assert-BuildPrerequisites', 'Ensure-RuntimeDirectory', 'Resolve-SelectedComponents')
         foreach ($name in $functions) {
@@ -379,6 +379,8 @@ Describe 'Verified deployment orchestration' {
             $script:RegistryChecks = @(); $script:WrongInitImage = $false; $script:DeploymentFault = ''
             $script:InitRegistryFailure = ''; $script:InitRegistryFailsAfterPreflight = $false; $script:KeepOldInitAfterRollout = $false
             $script:PromotionEvidence = @{}; $script:ApprovedBaselineOverride = @{}; $script:CompleteDeploymentSafetyFail = $false
+            # Parameters of platform.ps1 that the REAL Get-InterruptedCycleRecoveryRequest (extracted above, unmocked) reads.
+            $script:RecoverInterruptedCycleId = $null; $script:AuthorizeInterruptedCycleRecovery = $false; $script:ResumeAuditTag = $null
             $script:MissingManifestDigests = @(); $script:ProbeFailure = ''; $script:ProbeCalls = @(); $script:FreshChecks = @()
             $script:FreshProvenanceImages = @{}; $script:FreshAnchor = $false; $script:FreshInstallRunning = $false; $script:ChainChecks = @(); $script:PodsOutsideGraph = $false
             $script:FreshImage = 'ai-investment-registry:5000/ai-investment/research-engine@sha256:' + ('f' * 64)

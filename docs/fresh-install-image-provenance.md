@@ -186,10 +186,23 @@ given (either alone is refused). Publication:
   an existing tag is verified, never pushed over;
 - requires a tag reference (a digest-pinned image has nothing local to push);
 - requires `docker image inspect` of `localhost:5001/ai-investment/<c>:<tag>`
-  to report an ID equal to the digest the running Pod reports - otherwise the
-  local image is not shown to be what is running and nothing is pushed;
-- runs exactly `docker image inspect` and `docker push <localRef>`; no `tag`,
-  `rm`, `build`, `prune`, force flag or retagging;
+  to report an ID. If that ID already equals the digest the running Pod reports,
+  the existing tag is pushed directly. Otherwise (the two are different
+  encodings: config digest vs manifest vs containerd-synthesised digest, which
+  is the normal case for a k3d-imported image) **nothing is assumed**: the image
+  is first pushed under an inert staging tag
+  `fresh-provenance-staging-<tag>` (a local `docker tag` plus `docker push`; the
+  staging tag must not exist and is never reused), the staged content's
+  verified registry graph must contain the running Pods' digests, and only then
+  is the final existing tag pushed. If the proof fails the final tag is never
+  created and the error names the inert staging tag left in the registry
+  (registry content is additive; remove it only with your registry tooling).
+  If the Pods' digest is not part of what Docker can push at all (for example
+  containerd synthesised its own manifest on import), the proof cannot succeed
+  and publication stays blocked by design - see the failure table;
+- runs only `docker image inspect`, `docker tag` (staging path only) and
+  `docker push`; no `rm`, `rmi`, `build`, `prune`, force flag or retag of an
+  existing name;
 - is followed by full graph verification, a Pod-versus-graph check, and a
   second Deployment/Pod snapshot that must be **identical** to the one taken
   before publication (UID, generation, image strings, Pod UIDs, runtime
@@ -253,7 +266,8 @@ Run from the repository root, local k3d only.
 | `Registry API health check failed` / `returned HTTP n` | Registry down or wrong endpoint. A 404 is never interpreted. | Fix the registry; re-run. |
 | `Unexpected registry failure probing ... (HTTP status: 500)` | Non-404 error. | Investigate the registry. Never tolerated. |
 | `not in the registry: ... Nothing was changed` | Tags are only in k3d. | Review, then step 3. |
-| `Local image ... is not shown to be what is running` | Local Docker image differs from the running Pod (rebuilt since `up`, or different image store). | Do **not** force it. Re-run `up` (or rebuild-and-redeploy) so the local image and cluster agree. |
+| `could not be shown to be what is running ... final tag ... was NOT created` | The running Pods' digest is not in the registry graph of the local image's pushed content (image rebuilt since `up`, or containerd recorded a digest Docker cannot produce). | Do **not** force it. Capture the read-only diagnostics in section 9 and review; an inert staging tag was left. |
+| `Staging tag ... already exists` | A previous staged attempt left its tag. | Remove it with your registry tooling after review, or investigate; it is never reused. |
 | `appeared in the registry; refusing to push over it` | Someone pushed the tag meanwhile. | Re-run step 2; it will verify instead of publishing. |
 | `Registry graph does not prove ... Nothing was recorded` | Registry content differs from what runs. | Treat as an integrity incident; do not deploy. |
 | `Workload ... changed during provenance recording` | Pods/Deployment moved during the run. | Wait until stable; re-run. |
@@ -277,3 +291,13 @@ Invoke-Pester -Path scripts\database\tests\RollbackBaseline.Tests.ps1 -Output De
 
 Also run the repository's other database Pester suites. Nothing in these tests
 contacts a registry, cluster, Docker daemon or database.
+
+## 9. Read-only diagnostics when publication is blocked
+
+```powershell
+$tag = "dev-<timestamp>"   # the running tag
+docker image inspect "localhost:5001/ai-investment/api-gateway:$tag" --format '{{.Id}} {{json .RepoDigests}}'
+kubectl --context k3d-ai-investment-dev -n ai-investment get pods -o jsonpath="{range .items[*]}{.metadata.name}{' '}{range .status.containerStatuses[*]}{.name}{' '}{.imageID}{'\n'}{end}{end}"
+docker info --format '{{.DriverStatus}}'
+```
+Send the output (no secrets are involved) so the identity rule can be adapted.

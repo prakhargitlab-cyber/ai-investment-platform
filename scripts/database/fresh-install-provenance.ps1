@@ -68,7 +68,7 @@ function Get-RegistryManifestPresence {
         [Parameter(Mandatory = $true)][ValidateSet('api-gateway', 'research-engine', 'portfolio-service', 'frontend')][string]$Name,
         [Parameter(Mandatory = $true)][string]$Reference
     )
-    if ($Reference -notmatch '^(sha256:[a-f0-9]{64}|[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})$') { throw 'Invalid image reference' }
+    if ($Reference -cnotmatch '^(sha256:[a-f0-9]{64}|[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})$') { throw 'Invalid image reference' }
     try {
         $api = Invoke-WebRequest -Uri "$script:FreshInstallRegistryApi/" -Method Get -UseBasicParsing -TimeoutSec 30 -MaximumRedirection 0
     } catch {
@@ -104,6 +104,8 @@ function Resolve-RollbackBaselineRegistryImage {
         $Digest
     )
     Assert-ValidRollbackDigest -Name $Label -Digest $Digest
+    # PowerShell's -match is case-insensitive; the contract is LOWERCASE hex.
+    if ($Digest -cnotmatch '^sha256:[a-f0-9]{64}$') { throw "Approved rollback baseline is missing a valid sha256 digest for component '$Label' -- digests must be lowercase sha256:<64 hex>; refusing to proceed with a malformed baseline." }
     $presence = Get-RegistryManifestPresence -Name $Name -Reference $Digest
     if ($presence -eq 'NotFound') {
         return [pscustomobject]@{ Name = $Name; Label = $Label; Digest = $Digest; Available = $false; Image = $null; Reason = 'registry manifest returned HTTP 404' }
@@ -136,10 +138,10 @@ function ConvertFrom-FreshInstallImageReference {
     param([Parameter(Mandatory = $true)][string]$Name, [Parameter(Mandatory = $true)][string]$Image)
     $repositories = @("ai-investment-registry:5000/ai-investment/$Name", "localhost:5001/ai-investment/$Name")
     foreach ($repository in $repositories) {
-        if ($Image -match ('^' + [regex]::Escape($repository) + '@(sha256:[a-f0-9]{64})$')) {
+        if ($Image -cmatch ('^' + [regex]::Escape($repository) + '@(sha256:[a-f0-9]{64})$')) {
             return [pscustomobject]@{ Repository = $repository; Kind = 'digest'; Reference = $Matches[1]; Tag = $null }
         }
-        if ($Image -match ('^' + [regex]::Escape($repository) + ':([A-Za-z0-9_][A-Za-z0-9_.-]{0,127})$')) {
+        if ($Image -cmatch ('^' + [regex]::Escape($repository) + ':([A-Za-z0-9_][A-Za-z0-9_.-]{0,127})$')) {
             $tag = $Matches[1]
             if ($tag -eq 'latest') { throw "Image '$Image' uses the mutable 'latest' tag; no provenance can be attached to it." }
             return [pscustomobject]@{ Repository = $repository; Kind = 'tag'; Reference = $tag; Tag = $tag }
@@ -161,7 +163,7 @@ function Get-FreshInstallContainerPlan {
 
 function Get-FreshInstallDigestFromImageId {
     param([string]$ImageId)
-    if ($ImageId -notmatch '(sha256:[a-f0-9]{64})$') { throw "Pod runtime imageID '$ImageId' carries no sha256 digest." }
+    if ($ImageId -cnotmatch '(sha256:[a-f0-9]{64})$') { throw "Pod runtime imageID '$ImageId' carries no sha256 digest." }
     return $Matches[1]
 }
 
@@ -277,7 +279,7 @@ function Assert-FreshInstallContainerVerified {
     )
     $viaReference = Get-VerifiedRegistryImage $Name $Container.Reference
     if ($ExpectedImage -and $viaReference -ne $ExpectedImage) { throw "Image reference '$($Container.Image)' resolves to '$viaReference', not the expected '$ExpectedImage'." }
-    if ($viaReference -notmatch '@(sha256:[a-f0-9]{64})$') { throw "Verified image '$viaReference' has no root digest." }
+    if ($viaReference -cnotmatch '@(sha256:[a-f0-9]{64})$') { throw "Verified image '$viaReference' has no root digest." }
     $rootDigest = $Matches[1]
     $viaDigest = Get-VerifiedRegistryImage $Name $rootDigest
     if ($viaDigest -ne $viaReference) { throw "Image reference '$($Container.Image)' is not stable: it resolves to '$viaReference' but its root digest resolves to '$viaDigest'." }
@@ -350,7 +352,7 @@ function Get-VerifiedFreshInstallProvenance {
             if (-not $recorded) { continue }
             $entry = $recorded.Container
             $recordedImage = [string]$entry.image
-            if ($recordedImage -notmatch ('^ai-investment-registry:5000/ai-investment/' + [regex]::Escape($Name) + '@(sha256:[a-f0-9]{64})$')) { continue }
+            if ($recordedImage -cnotmatch ('^ai-investment-registry:5000/ai-investment/' + [regex]::Escape($Name) + '@(sha256:[a-f0-9]{64})$')) { continue }
             $recordedDigest = $Matches[1]
             if ($recordedImage -ne $VerifiedImage) { continue }
 
@@ -382,7 +384,7 @@ function Get-FreshInstallJsonFile {
 function Get-FreshInstallDigestImage {
     # Expected-repository, digest-pinned registry image of a component, or $null.
     param([string]$Name, $Image)
-    if ($Image -is [string] -and $Image -match ('^ai-investment-registry:5000/ai-investment/' + [regex]::Escape($Name) + '@(sha256:[a-f0-9]{64})$')) { return [pscustomobject]@{ Image = $Image; Digest = $Matches[1] } }
+    if ($Image -is [string] -and $Image -cmatch ('^ai-investment-registry:5000/ai-investment/' + [regex]::Escape($Name) + '@(sha256:[a-f0-9]{64})$')) { return [pscustomobject]@{ Image = $Image; Digest = $Matches[1] } }
     return $null
 }
 
@@ -591,6 +593,7 @@ function Invoke-PlatformRecordFreshImageProvenance {
         throw "These running images are not in the registry: $list. Nothing was changed. Re-run with -PublishFreshImages -AuthorizeFreshImagePublication to push the EXISTING tags (never overwritten), after reviewing them."
     }
     $pushed = @()
+    $staged = @()
     foreach ($item in $missing) {
         $c = $item.Container
         if ($c.Kind -ne 'tag') { throw "Cannot publish $($item.Name)/$($c.ContainerName): it is digest-pinned, so there is no local tag to push." }
@@ -598,9 +601,27 @@ function Invoke-PlatformRecordFreshImageProvenance {
         $localRef = "localhost:5001/ai-investment/$($item.Name):$($c.Tag)"
         if ($pushed -contains $localRef) { continue }
         $localId = (Invoke-DeploymentCommand 'docker' @('image', 'inspect', '--format', '{{.Id}}', $localRef) | Out-String).Trim()
-        if ($localId -notmatch '^sha256:[a-f0-9]{64}$') { throw "Local image $localRef was not found or has no usable ID; refusing to publish anything." }
+        if ($localId -cnotmatch '^sha256:[a-f0-9]{64}$') { throw "Local image $localRef was not found or has no usable ID; refusing to publish anything." }
         if ($localId -notin $podDigests) {
-            throw "Local image $localRef has ID $localId but the running pod(s) report $($podDigests -join ', '). The local image is not shown to be what is running; refusing to publish."
+            # The local Docker ID and the runtime digest are different encodings
+            # (config vs manifest vs containerd-synthesised digests) and are not
+            # comparable. Do NOT guess: push the image ONLY under an inert staging
+            # tag first, and require the running pods' digests to be inside the
+            # verified graph of what the registry now holds. The final (existing)
+            # tag is created only after that proof; a failure leaves no final tag.
+            $stagingTag = "fresh-provenance-staging-$($c.Tag)"
+            if ($stagingTag -cnotmatch '^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$') { throw "Cannot derive a staging tag for $($item.Name):$($c.Tag)." }
+            if ((Get-RegistryManifestPresence -Name $item.Name -Reference $stagingTag) -ne 'NotFound') { throw "Staging tag $($item.Name):$stagingTag already exists; refusing to reuse or overwrite it." }
+            $stagingRef = "localhost:5001/ai-investment/$($item.Name):$stagingTag"
+            Invoke-DeploymentCommand 'docker' @('tag', $localRef, $stagingRef) | Out-Host
+            Invoke-DeploymentCommand 'docker' @('push', $stagingRef) | Out-Host
+            $staged += $stagingRef
+            try {
+                $stagedImage = Get-VerifiedRegistryImage $item.Name $stagingTag
+                foreach ($digest in $podDigests) { Assert-VerifiedPodImage -Expected $stagedImage -Actual $digest }
+            } catch {
+                throw "Local image $localRef (ID $localId) could not be shown to be what is running: the running pod(s) report $($podDigests -join ', ') which is not in the verified registry graph of the pushed content ($($_.Exception.Message)). The final tag $($item.Name):$($c.Tag) was NOT created. Inert staging tag left in the registry: $stagingRef. Nothing was recorded."
+            }
         }
         # Re-probe immediately before the push: an existing tag is never overwritten.
         if ((Get-RegistryManifestPresence -Name $item.Name -Reference $c.Tag) -ne 'NotFound') { throw "Tag $($item.Name):$($c.Tag) appeared in the registry; refusing to push over it." }
@@ -643,6 +664,7 @@ function Invoke-PlatformRecordFreshImageProvenance {
         kubeContext   = $script:FreshInstallKubeContext
         namespace     = $script:FreshInstallNamespace
         published     = @($pushed)
+        stagingTags   = @($staged)
         components    = $components
     }
     $path = Write-FreshInstallProvenanceRecord -RuntimeDir $RuntimeDir -Record $record

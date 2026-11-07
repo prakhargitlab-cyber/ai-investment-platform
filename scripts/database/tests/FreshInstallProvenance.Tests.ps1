@@ -165,6 +165,7 @@ Describe 'fresh-install-provenance' {
                 if ($script:LocalImages.ContainsKey($Arguments[-1])) { return $script:LocalImages[$Arguments[-1]] }
                 throw 'docker failed: No such image'
             }
+            if ($Program -eq 'docker' -and $Arguments[0] -eq 'tag') { return }
             if ($Program -eq 'docker' -and $Arguments[0] -eq 'push') { $script:Pushed += $Arguments[1]; if ($script:OnPush) { & $script:OnPush $Arguments[1] }; return }
             throw "Unexpected command: $Program $($Arguments -join ' ')"
         }
@@ -298,7 +299,7 @@ Describe 'fresh-install-provenance' {
             'localhost:5001/ai-investment/frontend:latest', 'localhost:5001/ai-investment/frontend', 'docker.io/library/frontend:dev-1',
             'localhost:5001/ai-investment/api-gateway:dev-1', 'evil.example:5000/ai-investment/frontend:dev-1',
             'localhost:5001/ai-investment/frontend:dev-1@sha256:1111111111111111111111111111111111111111111111111111111111111111',
-            'localhost:5001/ai-investment/frontend@sha256:abc', ''
+            'localhost:5001/ai-investment/frontend@sha256:abc', 'localhost:5001/ai-investment/frontend@sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', ''
         ) {
             { ConvertFrom-FreshInstallImageReference -Name 'frontend' -Image $_ } | Should -Throw
         }
@@ -767,7 +768,7 @@ Describe 'fresh-install-provenance' {
             $script:LocalImages[(Get-FipLocalTagImage 'api-gateway')] = $script:Root
             Invoke-Record -Publish -Authorize | Out-Null
             $verbs = @($script:Cmds | Where-Object { $_[0] -eq 'docker' } | ForEach-Object { $_[1] })
-            @($verbs | Where-Object { $_ -notin @('image', 'push') }).Count | Should -Be 0
+            @($verbs | Where-Object { $_ -notin @('image', 'push') }).Count | Should -Be 0   # direct path: no docker tag at all
             @($script:Cmds | Where-Object { $_[0] -notin @('docker') }).Count | Should -Be 0
             @($script:Cmds | ForEach-Object { $_ -join ' ' } | Where-Object { $_ -match '--force|-f ' }).Count | Should -Be 0
         }
@@ -777,12 +778,53 @@ Describe 'fresh-install-provenance' {
             Invoke-Record -Names @('api-gateway', 'frontend') -Publish -Authorize | Out-Null
             ($script:Pushed -join ',') | Should -Be "localhost:5001/ai-investment/frontend:$script:Tag"
         }
-        It 'does not push when the local image ID is not what the running pods report' {
+        It 'direct path: pushes straight to the final tag only when the local ID already equals the pod digest (no staging tag, no docker tag)' {
+            Set-Missing
+            $script:LocalImages[(Get-FipLocalTagImage 'api-gateway')] = $script:Root
+            Invoke-Record -Publish -Authorize | Out-Null
+            @($script:Cmds | Where-Object { $_[0] -eq 'docker' -and $_[1] -eq 'tag' }).Count | Should -Be 0
+            $script:Pushed.Count | Should -Be 1
+        }
+        It 'staged path: a local ID that differs from the pod digest is proven by the verified graph of a staging tag BEFORE the final tag is created' {
+            Set-Missing
+            $stage = "fresh-provenance-staging-$script:Tag"
+            $script:Presence["api-gateway:$stage"] = 'NotFound'
+            $script:TagMap["api-gateway:$stage"] = $script:Root
+            $script:LocalImages[(Get-FipLocalTagImage 'api-gateway')] = $script:Other
+            $path = Invoke-Record -Publish -Authorize
+            $script:Pushed.Count | Should -Be 2
+            $script:Pushed[0] | Should -Be "localhost:5001/ai-investment/api-gateway:$stage"
+            $script:Pushed[1] | Should -Be "localhost:5001/ai-investment/api-gateway:$script:Tag"
+            $tagCmd = @($script:Cmds | Where-Object { $_[0] -eq 'docker' -and $_[1] -eq 'tag' })
+            $tagCmd.Count | Should -Be 1
+            $tagCmd[0][2] | Should -Be (Get-FipLocalTagImage 'api-gateway')
+            $rec = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+            (@($rec.stagingTags) -join ',') | Should -Be "localhost:5001/ai-investment/api-gateway:$stage"
+        }
+        It 'staged path: when the pod digest is NOT in the staged content, the final tag is never created and nothing is recorded' {
+            Set-Missing
+            $stage = "fresh-provenance-staging-$script:Tag"
+            $script:Presence["api-gateway:$stage"] = 'NotFound'
+            $script:TagMap["api-gateway:$stage"] = $script:Other
+            $script:LocalImages[(Get-FipLocalTagImage 'api-gateway')] = $script:Other
+            { Invoke-Record -Publish -Authorize } | Should -Throw '*could not be shown to be what is running*final tag*was NOT created*staging tag*'
+            $script:Pushed | Should -Not -Contain "localhost:5001/ai-investment/api-gateway:$script:Tag"
+            @(Get-FipRecords $script:RuntimeDir).Count | Should -Be 0
+        }
+        It 'staged path: a staging tag that already exists is never reused or overwritten' {
             Set-Missing
             $script:LocalImages[(Get-FipLocalTagImage 'api-gateway')] = $script:Other
-            { Invoke-Record -Publish -Authorize } | Should -Throw '*not shown to be what is running*'
+            { Invoke-Record -Publish -Authorize } | Should -Throw '*Staging tag*already exists*'
             $script:Pushed.Count | Should -Be 0
-            @(Get-FipRecords $script:RuntimeDir).Count | Should -Be 0
+        }
+        It 'staged path: an over-long tag cannot be staged' {
+            Set-Missing
+            $long = 'dev-' + ('x' * 120)
+            $script:Presence["api-gateway:$long"] = 'NotFound'
+            $script:Deployments['api-gateway'].spec.template.spec.containers[0].image = "localhost:5001/ai-investment/api-gateway:$long"
+            $script:LocalImages["localhost:5001/ai-investment/api-gateway:$long"] = $script:Other
+            { Invoke-Record -Publish -Authorize } | Should -Throw '*Cannot derive a staging tag*'
+            $script:Pushed.Count | Should -Be 0
         }
         It 'does not push when the local image does not exist' {
             Set-Missing
@@ -813,8 +855,12 @@ Describe 'fresh-install-provenance' {
         }
         It 'records nothing when, after publication, the registry graph does not contain the running pod digest' {
             Set-Missing
+            $stage = "fresh-provenance-staging-$script:Tag"
+            $script:Presence["api-gateway:$stage"] = 'NotFound'
+            $script:TagMap["api-gateway:$stage"] = $script:Other   # staged content matches the pod, so the final tag is pushed...
             $script:LocalImages[(Get-FipLocalTagImage 'api-gateway')] = $script:Other
             $script:Pods['api-gateway'][0].status.containerStatuses[0].imageID = "x@$script:Other"
+            # ...but the FINAL tag in the registry resolves to different content (race / moved tag): nothing may be recorded.
             { Invoke-Record -Publish -Authorize } | Should -Throw '*does not prove*Nothing was recorded*already pushed*'
             @(Get-FipRecords $script:RuntimeDir).Count | Should -Be 0
         }

@@ -1914,18 +1914,52 @@ function New-VerifiedDeploymentPatch {
     return @{ metadata=@{resourceVersion=$Deployment.metadata.resourceVersion}; spec=@{template=@{spec=$spec}} }
 }
 
+function Get-DeploymentMigrationManifest {
+    # Flyway's SQL checksum is CRC32 over UTF-8 lines, excluding BOM/newlines.
+    param([Parameter(Mandatory = $true)][string]$ProjectRoot)
+    $directory = Join-Path $ProjectRoot 'services/portfolio-service/src/main/resources/db/migration'
+    if (-not (Test-Path -LiteralPath $directory -PathType Container)) { throw 'Missing migration directory' }
+    $code = "import pathlib,zlib,json,sys; print(json.dumps({p.name:((zlib.crc32(''.join(p.read_text(encoding='utf-8-sig').splitlines()).encode())+2**31)%2**32)-2**31 for p in pathlib.Path(sys.argv[1]).glob('V*__*.sql')}))"
+    $manifest = (Invoke-DeploymentCommand python @('-c',$code,$directory) | Out-String) | ConvertFrom-Json
+    $properties = @($manifest.PSObject.Properties)
+    if ($properties.Count -eq 0) { throw 'Missing migration manifest' }
+    foreach ($property in $properties) {
+        if ($property.Name -cnotmatch '^V\d+__.+\.sql$' -or $property.Value -isnot [int] -and $property.Value -isnot [long]) { throw "Invalid migration manifest entry: $($property.Name)" }
+    }
+    return $manifest
+}
+
 # Definitions only. Loaded by platform.ps1; every external boundary is mockable.
 function Invoke-DeploymentObservation {
     param($Gate)
     $source=Get-Content -Raw (Join-Path $ProjectRoot 'scripts\database\deployment_observation.py')
     $expected=if($Gate.Migrations){$Gate.Migrations | ConvertTo-Json -Compress}else{'null'}
+    # null = exact match (the default); 'DISCOVER' = baseline observation; a list = the
+    # exact set of manifest scripts that must still be unapplied.
+    # Read straight from the gate: a function return would unroll an array.
+    $pendingState=$null
+    if ($Gate -is [Collections.IDictionary] -and $Gate.Contains('MigrationPending')) { $pendingState=$Gate['MigrationPending'] }
+    $pendingArgument=''
+    if ($null -ne $pendingState) {
+        if (-not $Gate.Migrations) { throw 'Migration transition declared without a migration manifest' }
+        if ($pendingState -is [string]) {
+            if ($pendingState -cne 'DISCOVER') { throw 'Invalid migration transition state' }
+            $pendingJson='"DISCOVER"'
+        } else {
+            $pendingNames=@($pendingState | Where-Object { $null -ne $_ })
+            foreach ($pendingName in $pendingNames) { if ($pendingName -isnot [string] -or $pendingName -cnotmatch '^V\d+__[A-Za-z0-9_.-]+\.sql$') { throw 'Invalid pending migration name' } }
+            $pendingJson=if ($pendingNames.Count -eq 0) { '[]' } else { '[' + (($pendingNames | ForEach-Object { '"' + $_ + '"' }) -join ',') + ']' }
+        }
+        $pendingArgument=", json.loads('$pendingJson')"
+    }
     if ($Gate.Recovery) {
         # Values were strictly validated (UUID/market allow-list); no quoting is possible.
         $recovery=[ordered]@{cycle_id=[string]$Gate.Recovery.cycle_id;market=[string]$Gate.Recovery.market} | ConvertTo-Json -Compress
         if ($recovery -notmatch '^\{"cycle_id":"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}","market":"NSE"\}$') { throw 'Invalid interrupted-cycle recovery request' }
-        $source += "`nraise SystemExit(main(json.loads('$expected'), json.loads('$recovery')))`n"
+        $source += "`nraise SystemExit(main(json.loads('$expected'), json.loads('$recovery')$pendingArgument))`n"
     } else {
-        $source += "`nraise SystemExit(main(json.loads('$expected')))`n"
+        if ($pendingArgument) { $source += "`nraise SystemExit(main(json.loads('$expected'), None$pendingArgument))`n" }
+        else { $source += "`nraise SystemExit(main(json.loads('$expected')))`n" }
     }
     $encoded=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($source))
     $result=Invoke-DeploymentKubectl @('exec',"pod/$($Gate.ResearchPod)",'-c','research-engine','--','python','-c',"import base64;exec(base64.b64decode('$encoded'))")
@@ -2274,9 +2308,12 @@ function Initialize-DeploymentSafety {
     }
     if ($Names -contains 'portfolio-service') {
         # Flyway's SQL checksum is CRC32 over UTF-8 lines, excluding BOM/newlines.
-        $code="import pathlib,zlib,json; print(json.dumps({p.name:((zlib.crc32(''.join(p.read_text(encoding='utf-8-sig').splitlines()).encode())+2**31)%2**32)-2**31 for p in pathlib.Path('services/portfolio-service/src/main/resources/db/migration').glob('V*__*.sql')}))"
-        $gate.Migrations=(Invoke-DeploymentCommand python @('-c',$code) | Out-String) | ConvertFrom-Json
-        if (-not $gate.Migrations -or @($gate.Migrations.PSObject.Properties).Count -eq 0) { throw 'Missing migration manifest' }
+        # Anchored to the project root, never to the process working directory: the
+        # manifest must describe the same sources the images are built from.
+        $gate.Migrations=Get-DeploymentMigrationManifest -ProjectRoot $ProjectRoot
+        # The ONLY baseline observation may record which manifest entries are not
+        # applied yet; every later observation must then match that list exactly.
+        $gate.MigrationPending='DISCOVER'
     }
     if ($Names -contains 'frontend') {
         $code='const fs=require("fs"),p=require("path"),v=new Set();function scan(d){for(const f of fs.readdirSync(d,{withFileTypes:true})){const n=p.join(d,f.name);if(f.isDirectory())scan(n);else if(n.endsWith(".js")){for(const m of fs.readFileSync(n,"utf8").matchAll(/apiBaseUrl:"([^"]*)",authDevLoginEnabled:(![01]|true|false)/g))v.add(JSON.stringify({apiBaseUrl:m[1],authDevLoginEnabled:["!0","true"].includes(m[2])?"true":"false"}));}}}scan("/app/.next");if(v.size!==1)process.exit(2);console.log([...v][0]);'
@@ -2287,6 +2324,12 @@ function Initialize-DeploymentSafety {
     Set-DeploymentPhase 'INITIAL_POSTGRES_OBSERVATION'
     if ($Recovery) { $gate.Recovery=$Recovery }
     $gate.Baseline=Invoke-DeploymentObservation $gate
+    if ($gate.Migrations) {
+        $hasPending=if ($gate.Baseline -is [Collections.IDictionary]) { $gate.Baseline.Contains('migration_pending') } else { $null -ne $gate.Baseline.PSObject.Properties['migration_pending'] }
+        if (-not $hasPending) { throw 'Baseline observation did not record the migration transition' }
+        $recordedPending=if ($gate.Baseline -is [Collections.IDictionary]) { $gate.Baseline['migration_pending'] } else { $gate.Baseline.PSObject.Properties['migration_pending'].Value }
+        $gate.MigrationPending=@($recordedPending | Where-Object { $null -ne $_ })
+    }
     if ($Recovery) { Assert-RecoveryWorkerExited $gate }
     $gate.Workloads=Invoke-DeploymentKubectl @('get','deployments,statefulsets','-o','json') | ConvertFrom-Json
     return $gate
@@ -2372,6 +2415,8 @@ function Complete-DeploymentSafety {
     Assert-DeploymentWorkloads $Gate $Names
     # DB state must also remain unchanged through rollout. Repoint only to new research pod.
     $Gate.ResearchPod=($pods.items | Where-Object {(Get-DeploymentOptionalProperty (Get-DeploymentOptionalProperty $_.metadata 'labels') 'app.kubernetes.io/component') -eq 'research-engine'}).metadata.name
+    # After the rollout every manifest migration must be applied: exact match, no pending transition.
+    if ($Gate.Migrations) { $Gate.MigrationPending=@() }
     $sample=Invoke-DeploymentObservation $Gate
     if ($sample.fingerprint -ne $Gate.Baseline.fingerprint) { throw 'Durable state changed during rollout' }
     if ($Gate.Recovery) { Assert-RecoveryNotResumed $Gate }

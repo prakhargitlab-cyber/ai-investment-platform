@@ -146,7 +146,60 @@ def recovery_target(conn, recovery, durable_work, slots):
     return reasons, block
 
 
-def observe(conn, expected_migrations=None, seconds=60, recovery=None):
+DISCOVER_PENDING = 'DISCOVER'
+_MIGRATION_VERSION = re.compile(r'^V(\d+)__.+\.sql$')
+
+
+def check_migrations(rows, expected_migrations, pending_migrations=None):
+    """Exact Flyway-history verification with an explicit, closed transition.
+
+    Every versioned row must be successful, appear in the independently built
+    manifest and carry the manifest checksum (no extra, failed, duplicated or
+    altered migration). Manifest entries that are not applied yet are only
+    allowed when they are declared in ``pending_migrations`` exactly (or
+    ``DISCOVER_PENDING`` is passed for the one baseline observation that
+    records the transition) and every one of them is newer than every applied
+    version. Returns the sorted list of pending scripts.
+    """
+    if pending_migrations is not None and pending_migrations != DISCOVER_PENDING and not (
+            isinstance(pending_migrations, list) and all(isinstance(x, str) for x in pending_migrations)
+            and len(set(pending_migrations)) == len(pending_migrations)):
+        raise Unknown('MIGRATION_MISMATCH')
+    # Flyway baseline/schema rows have checksum IS NULL and type in
+    # ('SCHEMA', 'BASELINE') -- they are not versioned migrations. Any other
+    # NULL-checksum row is corrupt. Versioned rows must all be success=true.
+    unexpected_null = [r for r in rows if r['checksum'] is None and r['type'] not in ('SCHEMA', 'BASELINE')]
+    if unexpected_null:
+        raise Unknown('MIGRATION_MISMATCH')
+    versioned = [r for r in rows if r['checksum'] is not None]
+    actual = {r['script']: r['checksum'] for r in versioned if r['success']}
+    if len(actual) != len(versioned):
+        raise Unknown('MIGRATION_MISMATCH')
+    for script, checksum in actual.items():
+        if script not in expected_migrations or expected_migrations[script] != checksum:
+            raise Unknown('MIGRATION_MISMATCH')
+    missing = sorted(set(expected_migrations) - set(actual))
+    if missing:
+        if pending_migrations is None:
+            raise Unknown('MIGRATION_MISMATCH')
+        if pending_migrations != DISCOVER_PENDING and sorted(pending_migrations) != missing:
+            raise Unknown('MIGRATION_MISMATCH')
+        if not actual:
+            # An empty history is not a baseline a transition can be measured from.
+            raise Unknown('MIGRATION_MISMATCH')
+        applied = [_MIGRATION_VERSION.match(name) for name in actual]
+        pending = [_MIGRATION_VERSION.match(name) for name in missing]
+        if not all(applied) or not all(pending):
+            raise Unknown('MIGRATION_MISMATCH')
+        newest_applied = max([int(m.group(1)) for m in applied], default=0)
+        if any(int(m.group(1)) <= newest_applied for m in pending):
+            raise Unknown('MIGRATION_MISMATCH')
+    elif pending_migrations not in (None, DISCOVER_PENDING) and pending_migrations:
+        raise Unknown('MIGRATION_MISMATCH')
+    return missing
+
+
+def observe(conn, expected_migrations=None, seconds=60, recovery=None, pending_migrations=None):
     if recovery is not None:
         if (not isinstance(recovery, dict) or set(recovery) != {'cycle_id', 'market'}
                 or not isinstance(recovery['cycle_id'], str) or not RECOVERY_CYCLE_ID.match(recovery['cycle_id'])
@@ -195,24 +248,13 @@ def observe(conn, expected_migrations=None, seconds=60, recovery=None):
         jobs = legacy_jobs(conn, durable, deadline, digest)
         if jobs['legacy_only_active']:
             active.append('LEGACY_WORK')
+        migration_pending = None
         if expected_migrations is not None:
             rows = conn.execute(
                 'SELECT script,checksum,success,type FROM portfolio.flyway_schema_history_portfolio ORDER BY installed_rank'
             ).fetchall()
-            # Flyway baseline/schema rows have checksum IS NULL and type in
-            # ('SCHEMA', 'BASELINE') — they are not versioned migrations and
-            # must not participate in the comparison. Any row with a NULL
-            # checksum that is NOT a schema/baseline row is corrupt and must
-            # be rejected. Versioned rows must all be success=true; a failed
-            # migration (success=false) is an explicit failure.
-            baseline = [r for r in rows if r['checksum'] is None and r['type'] in ('SCHEMA', 'BASELINE')]
-            versioned = [r for r in rows if r['checksum'] is not None]
-            unexpected_null = [r for r in rows if r['checksum'] is None and r['type'] not in ('SCHEMA', 'BASELINE')]
-            if unexpected_null:
-                raise Unknown('MIGRATION_MISMATCH')
-            actual = {r['script']: r['checksum'] for r in versioned if r['success']}
-            if len(actual) != len(versioned) or actual != expected_migrations:
-                raise Unknown('MIGRATION_MISMATCH')
+            migration_pending = check_migrations(rows, expected_migrations, pending_migrations)
+        migration_extra = {} if expected_migrations is None else {'migration_pending': migration_pending}
         block = None
         if recovery is not None:
             # Only the target's own DURABLE_WORK/ACTIVE_SLOT may be waived; every
@@ -223,14 +265,14 @@ def observe(conn, expected_migrations=None, seconds=60, recovery=None):
             raise Unknown('INCOMPLETE_OBSERVATION')
         if recovery is None:
             return {'status': 'BLOCKED' if active else 'QUIET_SNAPSHOT', 'reasons': sorted(set(active)),
-                    'fingerprint': digest.hexdigest(), 'counts': counts, **jobs}
+                    'fingerprint': digest.hexdigest(), 'counts': counts, **migration_extra, **jobs}
         return {'status': 'BLOCKED' if active else 'RECOVERY_SNAPSHOT', 'reasons': sorted(set(active)),
-                'fingerprint': digest.hexdigest(), 'counts': counts, 'recovery': block, **jobs}
+                'fingerprint': digest.hexdigest(), 'counts': counts, 'recovery': block, **migration_extra, **jobs}
     finally:
         conn.rollback()
 
 
-def main(expected_migrations=None, recovery=None):
+def main(expected_migrations=None, recovery=None, pending_migrations=None):
     # Only Settings is imported; never main, persistence constructors or workers.
     import psycopg
     from psycopg.rows import dict_row
@@ -244,7 +286,7 @@ def main(expected_migrations=None, recovery=None):
                 password=s.research_database_password or '', sslmode=s.research_database_ssl_mode,
                 connect_timeout=5, options='-c default_transaction_read_only=on -c statement_timeout=5000',
                 row_factory=dict_row) as conn:
-            result = observe(conn, expected_migrations, recovery=recovery)
+            result = observe(conn, expected_migrations, recovery=recovery, pending_migrations=pending_migrations)
     except Exception as exc:
         # Never print exception connection strings, credentials or malformed payloads.
         result = {'status': 'UNKNOWN', 'reason': str(exc) if isinstance(exc, Unknown) else type(exc).__name__}

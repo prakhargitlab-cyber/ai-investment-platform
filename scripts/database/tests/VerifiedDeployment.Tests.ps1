@@ -185,7 +185,7 @@ Describe 'Verified deployment orchestration' {
         $ast = [System.Management.Automation.Language.Parser]::ParseFile($platformPath, [ref]$tokens, [ref]$errors)
         if ($errors.Count) { throw ($errors | Out-String) }
         $functions = @('Invoke-DeploymentCommand', 'Invoke-DeploymentKubectl', 'Get-VerifiedRegistryImage',
-            'New-VerifiedDeploymentPatch', 'Get-LocalFullEtfExecutionFlag', 'Get-InterruptedCycleRecoveryRequest', 'Deploy-VerifiedRadarComponents', 'Deploy-VerifiedRadarComponentsCore', 'Deploy-SelectedComponents',
+            'New-VerifiedDeploymentPatch', 'Get-LocalFullEtfExecutionFlag', 'Get-InterruptedCycleRecoveryRequest', 'Deploy-VerifiedRadarComponents', 'Deploy-VerifiedRadarComponentsCore', 'New-DeploymentPatchPath', 'Deploy-SelectedComponents',
             'Initialize-DeploymentDiagnostics', 'Set-DeploymentPhase', 'ConvertTo-DeploymentArgument',
             'Assert-LocalPrerequisites', 'Assert-BuildPrerequisites', 'Ensure-RuntimeDirectory', 'Resolve-SelectedComponents')
         foreach ($name in $functions) {

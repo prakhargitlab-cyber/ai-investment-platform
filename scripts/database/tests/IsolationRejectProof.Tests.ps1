@@ -199,10 +199,80 @@ Test 'denial proof never trusts a bare counter helper or a separate counter read
     Assert ($probe -match 'Compare-DeploymentRejectEnforcement' -and $probe -match 'Get-DeploymentIsolationPolicyIdentity') 'Probe must compare rule instances and policy identity'
     Assert ($state -match "'iptables-save','-c'" -and $state -notmatch "'-L'") 'Counters must come from the same atomic snapshot'
 }
-Test 'artifact-only resume preserves interrupted patch evidence and never rebuilds' {
+Test 'artifact-only resume reuses published images: no Maven, Docker build, tag or push' {
     $core=Get-FunctionText 'Deploy-VerifiedRadarComponentsCore'
-    Assert ($core -match 'ResumeAuditTag -and \(Test-Path -LiteralPath \$path -PathType Leaf\)' -and $core -match 'Copy-Item -LiteralPath \$path -Destination \$preservedPatch') 'Interrupted patch not preserved'
-    Assert ($core -match '(?s)if \(\$ResumeAuditTag\) \{\s+Set-DeploymentPhase "VERIFY_EXISTING_IMAGE/\$name"\s+\$images\[\$name\]=Get-VerifiedRegistryImage \$name \$tag.*?continue') 'Resume must reuse the verified registry image without build or push'
+    Assert ($core -match '(?s)if \(\$ResumeAuditTag\) \{\s+Set-DeploymentPhase "VERIFY_EXISTING_IMAGE/\$name"\s+\$images\[\$name\]=Get-VerifiedRegistryImage \$name \$tag.*?continue') 'Resume must reuse the verified registry image'
+    Assert ($core -match 'if \(\$java\.Count -and -not \$ResumeAuditTag\) \{\s+Set-DeploymentPhase .JAVA_PACKAGE.') 'Maven packaging must be skipped on resume'
     Assert ($core -match 'ResumeAuditTag -and \$NoCache') 'NoCache must stay invalid for resume'
+    $resumeAt=$core.IndexOf('VERIFY_EXISTING_IMAGE')
+    foreach ($needle in @("'docker' (`$buildArgs","'docker' @('push'","Set-DeploymentPhase `"BUILD/","Set-DeploymentPhase `"PUSH/")) {
+        $at=$core.IndexOf($needle)
+        Assert ($at -lt 0 -or $at -gt $resumeAt) "Build/push statement before the resume branch: $needle"
+    }
+    $mvnAt=$core.IndexOf("'mvn'")
+    Assert ($mvnAt -gt $core.IndexOf('if ($java.Count -and -not $ResumeAuditTag)')) 'Maven must sit inside the non-resume guard'
+    Assert ($core -notmatch "docker.{0,20}'tag'|docker tag") 'No image tagging in the deployment core'
 }
+Test 'resumed patches never touch the interrupted attempt''s files and the rollout applies the new path' {
+    $core=Get-FunctionText 'Deploy-VerifiedRadarComponentsCore'
+    Assert ($core -match 'New-DeploymentPatchPath -RuntimeDirectory \$RuntimeDir -Name \$name -Tag \$tag -Resume:\(\[bool\]\$ResumeAuditTag\)') 'Patch path must come from the collision-checked helper'
+    Assert ($core -notmatch 'Copy-Item|interrupted-|Move-Item|Remove-Item') 'No copy/move/remove of original patches'
+    Assert ($core -match '--patch-file.,\$patchPaths\[\$name\]') 'Rollout must apply the recorded unique patch path'
+    Assert (([regex]::Matches($core,'Set-Content -LiteralPath \$path\b')).Count -eq 1) 'Exactly one patch write, to the helper path'
+}
+$tmp=Join-Path ([IO.Path]::GetTempPath()) ('resume-patch-tests-'+[guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmp | Out-Null
+$tag='review-20261107-211558-30f5022be3a14f05b01ba510ff2ba104'
+function Get-Sha($f) { return (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash }
+function New-OriginalPatch($name) {
+    $f=Join-Path $tmp "$name-$tag.patch.json"
+    [IO.File]::WriteAllBytes($f,[Text.Encoding]::ASCII.GetBytes('{"original":"interrupted attempt","name":"'+$name+'"}'))
+    return $f
+}
+try {
+    Test 'successful resume writes a new unique file; the original stays byte-for-byte unchanged' {
+        $orig=New-OriginalPatch 'research-engine'; $before=Get-Sha $orig; $bytes=[IO.File]::ReadAllBytes($orig)
+        $new=New-DeploymentPatchPath -RuntimeDirectory $tmp -Name 'research-engine' -Tag $tag -Resume
+        Assert ($new -cne $orig -and -not (Test-Path -LiteralPath $new)) 'Resume path must be new'
+        Assert ((Split-Path -Leaf $new) -cmatch "^research-engine-$tag\.resume-[0-9A-Za-z-]{8,100}\.patch\.json$") 'Unexpected resume file name'
+        @{spec='resumed'} | ConvertTo-Json | Set-Content -LiteralPath $new -Encoding ASCII
+        Assert ((Get-Sha $orig) -ceq $before) 'Original patch changed'
+        Assert (([IO.File]::ReadAllBytes($orig) -join ',') -ceq ($bytes -join ',')) 'Original bytes changed'
+        Assert ((Get-Content -LiteralPath $new -Raw) -match 'resumed') 'New patch not written'
+    }
+    Test 'each resumed attempt gets its own path' {
+        $a=New-DeploymentPatchPath -RuntimeDirectory $tmp -Name 'frontend' -Tag $tag -Resume
+        $b=New-DeploymentPatchPath -RuntimeDirectory $tmp -Name 'frontend' -Tag $tag -Resume
+        Assert ($a -cne $b) 'Two resume attempts must not share a path'
+    }
+    Test 'collision fails closed and leaves the original and the colliding file untouched' {
+        $orig=New-OriginalPatch 'api-gateway'; $before=Get-Sha $orig
+        $first=New-DeploymentPatchPath -RuntimeDirectory $tmp -Name 'api-gateway' -Tag $tag -Resume -UniqueSuffix 'fixed-suffix-0001'
+        [IO.File]::WriteAllText($first,'earlier resumed patch'); $firstHash=Get-Sha $first
+        Throws { New-DeploymentPatchPath -RuntimeDirectory $tmp -Name 'api-gateway' -Tag $tag -Resume -UniqueSuffix 'fixed-suffix-0001' } '*refusing to overwrite*'
+        Assert ((Get-Sha $orig) -ceq $before -and (Get-Sha $first) -ceq $firstHash) 'A failed resume attempt modified an existing artifact'
+    }
+    Test 'a non-resume run also refuses to overwrite an existing patch' {
+        $orig=New-OriginalPatch 'portfolio-service'; $before=Get-Sha $orig
+        Throws { New-DeploymentPatchPath -RuntimeDirectory $tmp -Name 'portfolio-service' -Tag $tag } '*refusing to overwrite*'
+        Assert ((Get-Sha $orig) -ceq $before) 'Existing patch modified'
+    }
+    Test 'the resume helper can never return the original path' {
+        foreach ($n in 'api-gateway','research-engine','portfolio-service','frontend') {
+            $orig=Join-Path $tmp "$n-$tag.patch.json"
+            1..20 | ForEach-Object { Assert ((New-DeploymentPatchPath -RuntimeDirectory $tmp -Name $n -Tag $tag -Resume) -cne $orig) 'Original path returned' }
+        }
+    }
+    Test 'invalid component, tag or suffix is rejected' {
+        Throws { New-DeploymentPatchPath -RuntimeDirectory $tmp -Name '..\evil' -Tag $tag -Resume } '*Invalid patch component*'
+        Throws { New-DeploymentPatchPath -RuntimeDirectory $tmp -Name 'frontend' -Tag 'review-x' -Resume } '*Invalid patch review tag*'
+        Throws { New-DeploymentPatchPath -RuntimeDirectory $tmp -Name 'frontend' -Tag $tag -Resume -UniqueSuffix '..\x' } '*Invalid patch suffix*'
+    }
+    Test 'a failure after the helper (patch never written) leaves the original unchanged' {
+        $orig=New-OriginalPatch 'research-engine'; $before=Get-Sha $orig
+        $p=New-DeploymentPatchPath -RuntimeDirectory $tmp -Name 'research-engine' -Tag $tag -Resume
+        Throws { throw 'simulated failure after path allocation' } '*simulated*'
+        Assert ((Get-Sha $orig) -ceq $before -and -not (Test-Path -LiteralPath $p)) 'Failed attempt altered artifacts'
+    }
+} finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 Write-Output "$script:Passed tests passed; no external commands executed."

@@ -2871,6 +2871,25 @@ function Assert-ResumeAudit {
     Write-Host 'Verified failed-run audit, workload snapshots, rollback images, isolation policy, durable-state continuity, no active scheduled/internal work, and original deployment identity.'
 }
 
+function New-DeploymentPatchPath {
+    # Returns a path that does not exist yet; fails closed on any collision.
+    # Resume: <component>-<tag>.resume-<UTC>-<random>.patch.json, never the
+    # original <component>-<tag>.patch.json of the interrupted attempt.
+    param([string]$RuntimeDirectory,[string]$Name,[string]$Tag,[switch]$Resume,[string]$UniqueSuffix)
+    if ($Name -cnotmatch '^(api-gateway|research-engine|portfolio-service|frontend)$') { throw 'Invalid patch component' }
+    if ($Tag -cnotmatch '^review-\d{8}-\d{6}-[0-9a-f]{32}$') { throw 'Invalid patch review tag' }
+    if ($Resume) {
+        if (-not $UniqueSuffix) { $UniqueSuffix = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfffZ') + '-' + [guid]::NewGuid().ToString('N') }
+        if ($UniqueSuffix -cnotmatch '^[0-9A-Za-z-]{8,80}$') { throw 'Invalid patch suffix' }
+        $leaf = "$Name-$Tag.resume-$UniqueSuffix.patch.json"
+    } else {
+        $leaf = "$Name-$Tag.patch.json"
+    }
+    $path = Join-Path $RuntimeDirectory $leaf
+    if (Test-Path -LiteralPath $path) { throw "Patch artifact already exists; refusing to overwrite: $leaf" }
+    return $path
+}
+
 function Deploy-VerifiedRadarComponentsCore {
     param([string[]]$Names)
     if (-not $Names -or @($Names | Where-Object { $_ -notin @('api-gateway','research-engine','portfolio-service','frontend') }).Count) { throw 'Invalid safe deployment selection' }
@@ -2990,7 +3009,10 @@ function Deploy-VerifiedRadarComponentsCore {
         Save-DeploymentBaseline -Tag $tag -Deployments $deployments -Gate $gate
     }
     $java = @($Names | Where-Object { $_ -in @('api-gateway','portfolio-service') })
-    if ($java.Count) {
+    # Artifact-only resume reuses the already published OCI images: no Maven
+    # packaging, Docker build, tag or push. Image identity is re-verified from the
+    # registry (Get-VerifiedRegistryImage) instead.
+    if ($java.Count -and -not $ResumeAuditTag) {
         Set-DeploymentPhase 'JAVA_PACKAGE'
         Assert-BuildPrerequisites
         Invoke-DeploymentCommand 'mvn' @('-f',(Join-Path $ProjectRoot 'services/pom.xml'),'-pl',($java -join ','),'-am','package','-DskipTests') | Out-Host
@@ -3037,14 +3059,10 @@ function Deploy-VerifiedRadarComponentsCore {
         $fresh=Invoke-DeploymentKubectl @('get','deployment',$name,'-o','json') | ConvertFrom-Json
         if ($fresh.metadata.resourceVersion -ne $deployments[$name].metadata.resourceVersion) { throw 'Deployment drift during observation' }
         $patch = New-VerifiedDeploymentPatch $fresh $name $images[$name]
-        $path = Join-Path $RuntimeDir "$name-$tag.patch.json"
-        if ($ResumeAuditTag -and (Test-Path -LiteralPath $path -PathType Leaf)) {
-            # Evidence of the interrupted attempt is never overwritten: keep a
-            # byte-for-byte copy under a unique name before writing the new patch.
-            $preservedPatch = Join-Path $RuntimeDir ("$name-$tag.interrupted-" + [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfffZ') + '.patch.json')
-            if (Test-Path -LiteralPath $preservedPatch) { throw 'Interrupted-attempt patch preservation target already exists' }
-            Copy-Item -LiteralPath $path -Destination $preservedPatch
-        }
+        # A resumed run never writes to the interrupted attempt's
+        # "<component>-<tag>.patch.json": its patch goes to a new unique path,
+        # and that exact path is what the rollout applies.
+        $path = New-DeploymentPatchPath -RuntimeDirectory $RuntimeDir -Name $name -Tag $tag -Resume:([bool]$ResumeAuditTag)
         $patch | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $path -Encoding ASCII
         $patchPaths[$name] = $path
     }

@@ -84,8 +84,11 @@ and `Get-DeploymentIsolationPolicyIdentity`).
 ## 4. What `-ResumeAuditTag` does (code-verified)
 
 * Artifact-only: for each component it calls `Get-VerifiedRegistryImage name tag`
-  and `continue`s; no `docker build`, no `docker push`. `-NoCache`, `-DryRun`,
-  `-Profile`, `-RecoverInterruptedCycleId` are rejected with it.
+  (registry manifests, config and blobs re-verified) and `continue`s. With
+  `-ResumeAuditTag` the script runs **no Maven packaging, no `docker build`, no
+  image tagging and no `docker push`**; the Java `JAVA_PACKAGE` phase and
+  `Assert-BuildPrerequisites` are skipped. `-NoCache`, `-DryRun`, `-Profile`
+  and `-RecoverInterruptedCycleId` are rejected with it.
 * `Assert-ResumeAudit` requires the saved audit directory
   (`.tmp/<tag>/original-deployments.json`, `original-workloads.json`,
   `isolation.json`, `observations.jsonl`) and `.tmp/rollback-<tag>.json`; the
@@ -96,12 +99,22 @@ and `Get-DeploymentIsolationPolicyIdentity`).
 * It re-runs the isolation probes (now with the corrected proof), the **full
   600 s quiet period**, final image/rollback re-verification and patch
   construction before any rollout.
-* **Fix in this change:** the resumed run used to rewrite
-  `<component>-<tag>.patch.json`, overwriting the interrupted attempt's
-  evidence. It now first copies any existing patch to
-  `<component>-<tag>.interrupted-<UTC>.patch.json` (never overwrites; fails if
-  that name exists). `rollback-<tag>.json`, `isolation.json` and the old
-  observations are not rewritten; new observations are appended.
+* **Immutable patch artifacts.** The interrupted attempt's
+  `.tmp/<component>-<tag>.patch.json` files are never opened for writing, copied,
+  moved or removed by a resume. Each resumed patch is written to a new path
+  `.tmp/<component>-<tag>.resume-<UTC>-<random>.patch.json` chosen by
+  `New-DeploymentPatchPath`, which fails closed if that path already exists
+  (and validates component, tag and suffix). The rollout runs
+  `kubectl patch --patch-file <that exact new path>`. A failure at any point
+  (collision, verification, quiet period, rollout) leaves the original files
+  byte-for-byte unchanged; a half-finished attempt can leave only its own new
+  `*.resume-*` file, which a later resume does not reuse. Non-resume runs also
+  refuse to overwrite an existing patch file.
+* `rollback-<tag>.json`, `isolation.json` and the old observations are not
+  rewritten; new observations are appended to `observations.jsonl`.
+* Unchanged requirements: explicit `-AcceptBootstrapRisk -ConfirmCallerFreeze`,
+  the full 600 s quiet period, final rollback-image re-verification (verified
+  rollback provenance) and the corrected isolation proof before any rollout.
 
 ## 5. Recovery runbook (do not start without explicit authorization)
 
@@ -109,7 +122,7 @@ Authorization needed from you, in writing in chat, before step 3: that the
 interrupted attempt `review-20261107-211558-30f5022be3a14f05b01ba510ff2ba104`
 may be resumed with the same component set, that the NetworkPolicy stays in
 place until the resumed run finishes, and that rollout (a real deployment) is
-approved. Research stays paused; do not approve rollback baseline v11.
+approved. Research stays paused; do not approve rollback baseline v11. No Maven, Docker build or push happens during the resume, so Maven/Docker need not be run.
 
 **Step 1 – Non-mutating preflight (PowerShell, read-only).**
 
@@ -142,9 +155,9 @@ step 1):
         -AcceptBootstrapRisk -ConfirmCallerFreeze -ResumeAuditTag $tag
 
 **Step 4 – Verify.** Hashes of the original `.tmp` evidence files unchanged
-(`rollback-<tag>.json`, `isolation.json`, the original patch files, the first
-observations); the preserved `*.interrupted-*.patch.json` present if a patch
-was rewritten.
+(`rollback-<tag>.json`, `isolation.json`, the original
+`<component>-<tag>.patch.json` files, the first observations). The applied
+patches are the new `<component>-<tag>.resume-*.patch.json` files.
 
 If any gate fails, the policy stays in place and nothing is rolled back
 automatically; stop and report the message.

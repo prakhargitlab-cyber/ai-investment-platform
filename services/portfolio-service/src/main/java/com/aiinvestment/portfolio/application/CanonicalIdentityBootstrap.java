@@ -42,12 +42,21 @@ public class CanonicalIdentityBootstrap {
             if (store.universeDue(now)) {
                 List<NseOfficialSecurityMaster.Listing> rows = official.listedEquities();
                 if (rows.isEmpty() || rows.size()>10000) throw new IllegalStateException("CANONICAL_BOOTSTRAP_FAILED");
+                // A failed/partial fresh import must not acquire a durable completion timestamp.
+                if (rows.stream().anyMatch(row -> row == null
+                        || !RadarCanonicalIdentity.validIsin(row.isin())
+                        || row.symbol()==null || row.symbol().isBlank() || !row.symbol().equals(row.symbol().trim().toUpperCase(Locale.ROOT))
+                        || row.symbol().chars().anyMatch(Character::isISOControl) || row.companyName()==null || row.companyName().isBlank()
+                        || row.series()==null || row.series().isBlank())) throw new IllegalStateException("CANONICAL_BOOTSTRAP_FAILED");
                 var isinCounts = rows.stream().collect(Collectors.groupingBy(NseOfficialSecurityMaster.Listing::isin, Collectors.counting()));
                 var symbolCounts = rows.stream().collect(Collectors.groupingBy(r -> r.symbol().toUpperCase(Locale.ROOT), Collectors.counting()));
+                boolean complete = true;
                 for (var row : rows) {
+                    store.requireOwnership(owner,Instant.now());
                     if (!Set.of("EQ","BE","BZ","SM","ST","IV").contains(row.series().toUpperCase(Locale.ROOT))) continue;
                     if (isinCounts.get(row.isin()) != 1 || symbolCounts.get(row.symbol().toUpperCase(Locale.ROOT)) != 1) {
                         log.warn("canonical_identity_bootstrap event=CANONICAL_BOOTSTRAP_FAILED reason=AMBIGUOUS_OFFICIAL_IDENTITY symbol={}", row.symbol());
+                        complete = false;
                         continue;
                     }
                     try {
@@ -61,14 +70,21 @@ public class CanonicalIdentityBootstrap {
                             instruments.canonicalizeOfficialNse(row.isin(), row.symbol(), row.companyName(), "NSE_OFFICIAL_ISIN_BOOTSTRAP");
                         }
                     }
-                    catch (RuntimeException rejected) { log.warn("canonical_identity_bootstrap event=CANONICAL_BOOTSTRAP_FAILED reason=IDENTITY_REJECTED symbol={}", row.symbol()); }
+                    catch (RuntimeException rejected) {
+                        complete = false;
+                        log.warn("canonical_identity_bootstrap event=CANONICAL_BOOTSTRAP_FAILED reason=IDENTITY_REJECTED symbol={}", row.symbol());
+                    }
                 }
+                if (!complete) throw new IllegalStateException("CANONICAL_BOOTSTRAP_FAILED");
+                store.requireOwnership(owner,Instant.now());
                 store.universeLoaded(now);
             }
+            store.requireOwnership(owner,Instant.now());
             if (store.referenceDue(now)) {
                 try { nifty.refresh(); store.referenceLoaded(now); }
                 catch (RuntimeException unavailable) { log.warn("canonical_identity_bootstrap event=PROVIDER_TEMPORARILY_UNAVAILABLE provider=NIFTY_REFERENCE"); }
             }
+            store.requireOwnership(owner,Instant.now());
             store.enqueue();
             List<UUID> ids = store.dueMappings(Math.max(1, Math.min(batchSize, 40)), Instant.now());
             List<Callable<GlobalInstrumentReconciliationService.Outcome>> tasks = ids.stream()
@@ -76,6 +92,7 @@ public class CanonicalIdentityBootstrap {
             var results = workers.invokeAll(tasks, 160, TimeUnit.SECONDS);
             boolean allUnavailable = !results.isEmpty();
             for (int i=0; i<results.size(); i++) {
+                store.requireOwnership(owner,Instant.now());
                 var result = results.get(i);
                 GlobalInstrumentReconciliationService.Outcome outcome;
                 try { outcome = result.get(); }

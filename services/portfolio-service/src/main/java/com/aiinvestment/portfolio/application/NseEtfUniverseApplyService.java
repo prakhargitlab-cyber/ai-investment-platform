@@ -14,10 +14,23 @@ import java.util.concurrent.atomic.AtomicBoolean;
 @Service
 public class NseEtfUniverseApplyService {
     private final NseEtfUniverseBootstrapService bootstrap;
+    private final NseEtfInitializationService initialization;
     private final AtomicBoolean running = new AtomicBoolean(false);
 
     public NseEtfUniverseApplyService(NseEtfUniverseBootstrapService bootstrap) {
-        this.bootstrap = bootstrap;
+        this(bootstrap,null);
+    }
+    @org.springframework.beans.factory.annotation.Autowired
+    public NseEtfUniverseApplyService(NseEtfUniverseBootstrapService bootstrap,NseEtfInitializationService initialization) {
+        this.bootstrap=bootstrap; this.initialization=initialization;
+    }
+    /** Separate explicit workflow; old apply and single provisioning remain missing-only. */
+    public Optional<NseEtfInitializationService.Result> initialize() {
+        if (!running.compareAndSet(false,true)) return Optional.empty();
+        try {
+            if (initialization==null) throw new IllegalStateException("ETF_INITIALIZATION_UNAVAILABLE");
+            return Optional.of(initialization.initialize());
+        } finally { running.set(false); }
     }
 
     public Optional<Result> apply() {

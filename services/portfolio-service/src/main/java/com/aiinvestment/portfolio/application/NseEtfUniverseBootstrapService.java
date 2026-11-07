@@ -68,6 +68,12 @@ public class NseEtfUniverseBootstrapService {
         this.instruments = instruments;
     }
 
+    /** No-fetch creation primitive for explicit initialization after BOTH whole official lists
+     * have been validated. Uses the same selected-identity transaction and never reclassifies. */
+    public InstrumentMasterEntity provisionValidatedMissingEtf(NseEtfListingValidation.Candidate candidate) {
+        return instruments.canonicalizeSelectedOfficialEtf(candidate.isin(),candidate.symbol(),candidate.securityName());
+    }
+
     public Summary bootstrapMissingEtfs() {
         List<NseOfficialEtfSecurityList.Listing> listings;
         try {

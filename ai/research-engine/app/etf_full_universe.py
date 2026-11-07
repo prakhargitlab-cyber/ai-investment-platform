@@ -417,7 +417,7 @@ async def run_full_etf_cycle(repository, orchestrator, *, checkpoint, cycle_id, 
                 raise UniverseUnavailableError("canonical ETF universe could not be resolved",
                                                   error_code='ETF_CANONICAL_UNIVERSE_UNAVAILABLE')
             if not canonical:
-                raise UniverseUnavailableError("canonical ETF universe resolved no active equities",
+                raise UniverseUnavailableError("canonical ETF universe resolved no active ETFs",
                                                   error_code='ETF_CANONICAL_UNIVERSE_EMPTY')
             if not all(isinstance(row, dict) and row.get('globalInstrumentId') for row in canonical):
                 raise UniverseUnavailableError("canonical ETF universe was malformed and unverifiable",

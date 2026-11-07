@@ -76,9 +76,8 @@ research:
   # LOCAL/DEV: permit ADMIN-initiated ETF Radar after canonical initialization.
   # Does not schedule or auto-submit a full-universe run.
   etfManualExecutionEnabled: true
-  # LOCAL/DEV: independent full-NSE-universe permission, also kept
-  # explicitly false unless expressly approved for a controlled run; see
-  # research_etf_full_universe_execution_enabled in app/settings.py.
+  # LOCAL/DEV: allow explicit ADMIN full-NSE-universe submissions after the
+  # canonical initialization/readiness gate. This never submits a cycle itself.
   etfFullUniverseExecutionEnabled: true
   # LOCAL/DEV: one explicit, independently-verified NSE trading-series
   # override, confirmed against the official NSE Security-wise Archives

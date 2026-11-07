@@ -108,17 +108,21 @@ public class OfficialNseSecurityMasterClient implements NseOfficialSecurityMaste
     static List<Listing> parseListings(String csv) throws Exception {
         if (csv == null) throw new IllegalArgumentException("NSE_MASTER_BODY_REQUIRED");
         List<Listing> out = new ArrayList<>();
-        try (CSVParser parser = CSVFormat.DEFAULT.builder().setHeader().setSkipHeaderRecord(true).setTrim(true).build()
+        try (CSVParser parser = CSVFormat.DEFAULT.builder().setHeader().setSkipHeaderRecord(true).setTrim(true)
+                .setDuplicateHeaderMode(org.apache.commons.csv.DuplicateHeaderMode.DISALLOW).build()
                 .parse(new StringReader(csv))) {
             if (!parser.getHeaderMap().keySet().containsAll(REQUIRED_LISTING_HEADERS)) {
                 throw new IllegalArgumentException("NSE_MASTER_REQUIRED_HEADERS_MISSING");
             }
             for (CSVRecord row : parser) {
-                String isin = InstrumentMasterEntity.normalizeIsin(value(row, "ISIN NUMBER"));
+                if (!row.isConsistent()) throw new IllegalArgumentException("NSE_MASTER_INVALID_RECORD");
+                String isin = value(row, "ISIN NUMBER");
                 String symbol = value(row, "SYMBOL");
-                if (isin != null && symbol != null) {
-                    out.add(new Listing(symbol, isin, value(row, "NAME OF COMPANY"), value(row, "SERIES")));
-                }
+                String name = value(row,"NAME OF COMPANY");
+                String series = value(row,"SERIES");
+                if (!RadarCanonicalIdentity.validIsin(isin) || symbol == null || name == null || series == null)
+                    throw new IllegalArgumentException("NSE_MASTER_INVALID_IDENTITY");
+                out.add(new Listing(symbol,isin,name,series));
             }
         }
         return out;

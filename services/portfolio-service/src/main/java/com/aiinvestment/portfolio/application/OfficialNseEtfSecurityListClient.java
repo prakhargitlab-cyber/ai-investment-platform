@@ -61,7 +61,7 @@ public class OfficialNseEtfSecurityListClient implements NseOfficialEtfSecurityL
     }
 
     /**
-     * Fetches the ETF list ONCE and returns every well-formed row -- used by bounded bulk passes
+     * Fetches the ETF list ONCE and requires every row to be well formed -- used by bounded bulk passes
      * (see NseOfficialEtfSecurityList#listAll) instead of calling {@link #lookupByIsin} once per
      * instrument, which would re-download and re-parse the entire CSV for every single lookup.
      * Unlike lookupByIsin, failure is signaled by throwing IllegalStateException rather than
@@ -93,17 +93,21 @@ public class OfficialNseEtfSecurityListClient implements NseOfficialEtfSecurityL
 
     static List<Listing> parseAll(String csv) throws Exception {
         List<Listing> out = new ArrayList<>();
-        try (CSVParser parser = CSVFormat.DEFAULT.builder().setHeader().setSkipHeaderRecord(true).setTrim(true).build()
+        try (CSVParser parser = CSVFormat.DEFAULT.builder().setHeader().setSkipHeaderRecord(true).setTrim(true)
+                .setDuplicateHeaderMode(org.apache.commons.csv.DuplicateHeaderMode.DISALLOW).build()
                 .parse(new StringReader(csv))) {
             if (!parser.getHeaderMap().keySet().containsAll(List.of("Symbol", "SecurityName", "ISINNumber")))
                 throw new IllegalArgumentException("NSE_ETF_LIST_REQUIRED_HEADERS_MISSING");
             for (CSVRecord row : parser) {
-                String isin = InstrumentMasterEntity.normalizeIsin(value(row, "ISINNumber"));
+                if (!row.isConsistent()) throw new IllegalArgumentException("NSE_ETF_LIST_INVALID_RECORD");
+                String isin = value(row, "ISINNumber");
                 String symbol = value(row, "Symbol");
                 String securityName = value(row, "SecurityName");
-                if (isin != null && symbol != null && securityName != null) {
-                    out.add(new Listing(symbol, isin, securityName, value(row, "Underlying")));
-                }
+                // Dropping one malformed row would falsely certify a partial source as complete,
+                // and can conceal a malformed duplicate of a valid identity later in this file.
+                if (!RadarCanonicalIdentity.validIsin(isin) || symbol == null || securityName == null)
+                    throw new IllegalArgumentException("NSE_ETF_LIST_INVALID_IDENTITY");
+                out.add(new Listing(symbol, isin, securityName, value(row, "Underlying")));
             }
         }
         return out;

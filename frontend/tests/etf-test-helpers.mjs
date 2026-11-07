@@ -110,6 +110,11 @@ export const textOf = (tree) => {
 };
 export const button = (tree, label) =>
   tree.root.findAllByType("button").find((n) => n.children.join("") === label);
+export function readinessReport(changes = {}) {
+  const ready = { status: "READY", can_submit: true, canonical_count: 2, codes: [] };
+  return { status: "READY", checked_at: "2026-11-07T10:00:00+00:00",
+    radars: { EQUITY: { ...ready }, ETF: { ...ready }, ...changes } };
+}
 export const change = (tree, label, value) =>
   tree.root
     .findAllByType("label")

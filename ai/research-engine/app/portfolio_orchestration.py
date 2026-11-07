@@ -118,6 +118,20 @@ class PortfolioResearchOrchestrator:
         self.structured_provider = structured_provider or YahooFinanceProvider(settings)
         self._structured_by_instrument: dict[UUID, tuple[datetime, object]] = {}
 
+    async def radar_deployment_readiness(self, *, correlation_id=None, identity_headers=None):
+        """Read initialization state only; never trigger reference onboarding."""
+        headers = {key: value for key, value in (identity_headers or {}).items() if value}
+        if correlation_id:
+            headers['X-Correlation-Id'] = correlation_id
+        try:
+            response = await self._client.get(
+                f'{self.settings.portfolio_service_base_url}/api/v1/market-universe/india/radars/readiness',
+                headers=headers or None)
+            response.raise_for_status()
+            return response.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            raise PortfolioServiceUnavailableError('Canonical Radar readiness unavailable') from exc
+
     async def active_global_equities(
         self,
         *,

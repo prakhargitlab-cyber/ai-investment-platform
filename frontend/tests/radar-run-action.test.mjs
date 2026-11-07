@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import { readinessReport } from './etf-test-helpers.mjs';
 
 const dirname = path.dirname(fileURLToPath(import.meta.url));
 const opportunityRadarSource = fs.readFileSync(path.join(dirname, '../app/components/opportunity-radar.tsx'), 'utf8');
@@ -40,8 +41,8 @@ test('the Equity run action explicitly requests the FULL analysis scope on every
 });
 
 test('both run buttons are disabled while their own cycle is non-terminal (no double submit)', () => {
-  assert.match(opportunityRadarSource, /disabled=\{running \|\| discoveryLoading\}/);
-  assert.match(etfRadarSource, /disabled=\{running \|\| starting\}/);
+  assert.match(opportunityRadarSource, /disabled=\{running \|\| discoveryLoading \|\| !businessReadiness\.canSubmit\}/);
+  assert.match(etfRadarSource, /disabled=\{running \|\| starting \|\| !businessReadiness\.canSubmit\}/);
   assert.match(opportunityRadarSource, /const running = !!activeCycle && !isTerminalRadarStatus\(activeCycle\.status\);/);
   assert.match(etfRadarSource, /const running = !!activeCycle && !isTerminalRadarStatus\(activeCycle\.status\);/);
 });
@@ -155,7 +156,10 @@ function loadComponent(filename, api = {}) {
     const require = spec => {
       if (spec.endsWith('.css')) return {};
       if (spec === './etf-price-history') return { EtfPriceHistory: () => null };
-      if (spec.includes('portfolio-api')) return { request: api.request };
+      // Lifecycle tests explicitly assume initialized business data. Dedicated
+      // radar-business-readiness tests exercise pending/blocked/error contracts.
+      if (spec.includes('portfolio-api')) return { request: (url, ...args) =>
+        url === '/api/v1/research/radars/readiness' ? Promise.resolve(readinessReport()) : api.request(url, ...args) };
       if (spec.includes('admin-api')) return { adminApi: api };
       if (spec.startsWith('.')) {
         const base = path.resolve(path.dirname(file), spec);

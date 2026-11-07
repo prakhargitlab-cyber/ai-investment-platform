@@ -242,6 +242,35 @@ async def _radar_read(operation, *args, **kwargs):
         return operation(*args, **kwargs)
 
 
+async def _radar_deployment_readiness(request):
+    from app.radar_deployment_readiness import read_radar_deployment_readiness
+    headers = request.headers
+    identity = _identity_headers(headers.get('x-aip-user-id'), headers.get('x-aip-user-issuer'),
+        headers.get('x-aip-user-subject'), None, None, headers.get('x-aip-user-roles'))
+    return await read_radar_deployment_readiness(repository, portfolio_orchestrator, settings,
+        identity_headers=identity, correlation_id=headers.get('x-correlation-id'))
+
+
+@app.get('/api/v1/research/radars/readiness')
+async def radar_deployment_readiness(request: Request):
+    """Authenticated, read-only initialization status; never starts research."""
+    headers = request.headers
+    _require_research_user(headers.get('x-aip-user-id'), headers.get('x-aip-user-issuer'),
+                           headers.get('x-aip-user-subject'))
+    return await _radar_deployment_readiness(request)
+
+
+async def _require_fresh_radar_ready(radar, request):
+    # Called only under the worker's submission lock for a fresh request.
+    # A concurrently created foreign slot still uses the existing DB arbitration.
+    report = await _radar_deployment_readiness(request)
+    readiness = report['radars'][radar]
+    only_active = (readiness['active_cycle_id'] is not None and readiness['codes']
+                   and all(item['code'] == 'RADAR_ACTIVE_CYCLE' for item in readiness['codes']))
+    if not readiness['can_submit'] and not only_active:
+        raise HTTPException(409, detail={'code': 'RADAR_NOT_READY', 'radar': radar, 'readiness': readiness})
+
+
 @app.get('/api/v1/research/opportunities/cycles')
 async def recent_opportunity_cycles(limit: int = Query(default=20, ge=1, le=50)):
     loader = getattr(repository.persistence, 'recent_opportunity_cycles', None)
@@ -442,7 +471,8 @@ async def full_etf_cycle(body: EtfFullUniverseRequest, request: Request):
         # Production path: automatic scheduler is running (or recovery
         # pause is lifted). Use the generic durable worker.
         return JSONResponse(status_code=202, content=await _etf_radar_worker().submit_async(
-            {'top_n': None, 'full_universe_limits': body.model_dump()}))
+            {'top_n': None, 'full_universe_limits': body.model_dump()},
+            pre_admission=lambda: _require_fresh_radar_ready('ETF', request)))
     # Recovery-paused path: manual full-universe execution additionally
     # requires the scheduler to be explicitly disabled (part of the
     # independent full-universe gate predicate).
@@ -450,7 +480,8 @@ async def full_etf_cycle(body: EtfFullUniverseRequest, request: Request):
         raise HTTPException(503, 'FULL_UNIVERSE_EXECUTION_NOT_AUTHORIZED')
     try:
         result = await _etf_radar_worker().submit_manual_etf_async(
-            {'full_universe_limits': body.model_dump()}, scope='FULL_UNIVERSE')
+            {'full_universe_limits': body.model_dump()}, scope='FULL_UNIVERSE',
+            pre_admission=lambda: _require_fresh_radar_ready('ETF', request))
     except ManualEtfAdmissionError as exc:
         raise HTTPException(409, str(exc))
     return JSONResponse(status_code=202, content=result)
@@ -753,7 +784,8 @@ async def opportunity_cycle(body: OpportunityCycleRequest, request: Request):
         if body.candidate_ids is not None:
             return await diagnostics()
         return JSONResponse(status_code=202, content=await _opportunity_worker().submit_async(
-            {'top_n': body.top_n, 'shortlist_limit': body.shortlist_limit, 'analysis_scope': body.analysis_scope}))
+            {'top_n': body.top_n, 'shortlist_limit': body.shortlist_limit, 'analysis_scope': body.analysis_scope},
+            pre_admission=lambda: _require_fresh_radar_ready('EQUITY', request)))
     # LOCAL-only manual gate: authorized ADMIN execution despite a paused
     # automatic scheduler. When the LOCAL gate is not satisfied, surface the
     # same RECOVERY_PAUSED contract used by the production submission path so
@@ -769,7 +801,8 @@ async def opportunity_cycle(body: OpportunityCycleRequest, request: Request):
         return await diagnostics()
     try:
         content = await _opportunity_worker().submit_manual_equity_async(
-            {'top_n': body.top_n, 'shortlist_limit': body.shortlist_limit, 'analysis_scope': body.analysis_scope})
+            {'top_n': body.top_n, 'shortlist_limit': body.shortlist_limit, 'analysis_scope': body.analysis_scope},
+            pre_admission=lambda: _require_fresh_radar_ready('EQUITY', request))
     except ManualEtfAdmissionError as exc:
         # Surface the worker's specific admission-refusal reason (e.g. an
         # in-flight/active cycle requiring review) rather than collapsing

@@ -17,6 +17,7 @@ import asyncio
 import logging
 from contextlib import suppress
 from datetime import datetime, timezone, timedelta
+from typing import Awaitable, Callable
 from uuid import uuid4
 
 from app.cycle_checkpoint import (DEFAULT_LEASE_SECONDS, CycleCheckpoint, CycleOwnershipLost, EXTERNAL_RESPONSE_PHASES, new_owner_id)
@@ -201,7 +202,7 @@ class OpportunityCycleWorker:
         self.task = asyncio.create_task(self._work(), name='global-opportunity-worker')
         await self._take_over_async()
 
-    async def submit_async(self, parameters):
+    async def submit_async(self, parameters, *, pre_admission: Callable[[], Awaitable[None]] | None = None):
         # Keep queue/cache mutation on the event loop; serialize submissions
         # while the single shared connection performs durable admission.
         async with self._submission_lock:
@@ -226,6 +227,17 @@ class OpportunityCycleWorker:
                     self.queue.task_done()
                     if queued['cycle_id'] != cancelled_id:
                         self.queue.put_nowait(queued)
+            if pre_admission is not None:
+                # Existing work coalesces before checking prerequisites for a
+                # fresh run. Keep this read under the submission lock, before
+                # any new durable job or queue mutation.
+                if self._resumable_supported():
+                    existing = await self._blocking(self._store.active_cycle_run, self.market)
+                    if existing is not None:
+                        job = await self._blocking(self._job_for_run, existing)
+                        await self._take_over_async()
+                        return {**job, 'coalesced': True, 'cancelled': existing['status'] == 'CANCEL_REQUESTED'}
+                await pre_admission()
             parameters = {**parameters, 'correlation_id': str(uuid4())}
             cycle_id = str(uuid4())
             if self._resumable_supported():
@@ -268,7 +280,8 @@ class OpportunityCycleWorker:
             return scope_error
         return None
 
-    async def submit_manual_etf_async(self, parameters, *, scope='BOUNDED', allow_active=False):
+    async def submit_manual_etf_async(self, parameters, *, scope='BOUNDED', allow_active=False,
+                                      pre_admission: Callable[[], Awaitable[None]] | None = None):
         """Admit a single manual ETF Radar cycle under the paused-diagnostics gate.
 
         Unlike ``submit_async``, this bypasses the recovery-pause early-return so
@@ -300,6 +313,8 @@ class OpportunityCycleWorker:
                     if run.get('status') == 'ACCEPTED' and run.get('owner_id') == self.owner_id:
                         return {**self._job_for_run(run), 'coalesced': True, 'status': 'ACCEPTED'}
                     raise ManualEtfAdmissionError('ETF_ACTIVE_CYCLE_REQUIRES_REVIEW')
+            if pre_admission is not None:
+                await pre_admission()
             parameters = {**(parameters or {}), 'correlation_id': str(uuid4()), 'manual_etf_scope': scope}
             if scope == 'FULL_UNIVERSE' and 'full_universe_limits' in (parameters or {}):
                 parameters = {**parameters, 'full_universe_limits': parameters['full_universe_limits']}
@@ -317,7 +332,8 @@ class OpportunityCycleWorker:
             self.task = asyncio.create_task(self._work(), name='manual-etf-opportunity-worker')
             return dict(value)
 
-    async def submit_manual_equity_async(self, parameters):
+    async def submit_manual_equity_async(self, parameters, *,
+                                         pre_admission: Callable[[], Awaitable[None]] | None = None):
         """Admit a single manual Equity Radar cycle under the LOCAL gate.
 
         Only available when environment is LOCAL, recovery is paused, the
@@ -342,6 +358,8 @@ class OpportunityCycleWorker:
                 run = await self._blocking(self._store.active_cycle_run, self.market)
                 if run is not None:
                     raise ManualEtfAdmissionError('ETF_ACTIVE_CYCLE_REQUIRES_REVIEW')
+            if pre_admission is not None:
+                await pre_admission()
             parameters = {**(parameters or {}), 'correlation_id': str(uuid4())}
             cycle_id = str(uuid4())
             if self._resumable_supported():

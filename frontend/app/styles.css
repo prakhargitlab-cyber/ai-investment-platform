@@ -3220,6 +3220,10 @@ tbody tr[class*="ownership-"] td {
   letter-spacing: 0.04em;
   color: var(--text-muted);
 }
+.radar-business-readiness { margin: var(--space-3) 0; overflow-wrap: anywhere; }
+.radar-business-readiness p { margin: var(--space-2) 0; }
+.radar-readiness-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.radar-business-readiness [role="group"] .button { margin: 0 var(--space-2) var(--space-2) 0; }
 @media (max-width: 1180px) {
   .etf-analysis-panels { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }

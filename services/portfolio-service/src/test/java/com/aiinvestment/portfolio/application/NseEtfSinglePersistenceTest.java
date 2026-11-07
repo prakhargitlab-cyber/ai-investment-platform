@@ -28,7 +28,7 @@ import static org.mockito.Mockito.*;
 @AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.ANY)
 @ContextConfiguration(classes = NseEtfSinglePersistenceTest.Config.class)
 class NseEtfSinglePersistenceTest {
-    @Configuration
+    // Explicit lite configuration, not a component discoverable by application scans.
     @EntityScan(basePackageClasses = InstrumentMasterEntity.class)
     @EnableJpaRepositories(basePackageClasses = InstrumentMasterRepository.class)
     @Import(InstrumentMasterService.class)

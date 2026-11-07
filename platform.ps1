@@ -1,5 +1,5 @@
 ﻿param(
-    [ValidateSet("up", "deploy", "down", "clean", "status", "url", "components", "backup", "backups", "backup-verify", "restore", "reconcile-rollback-baseline", "approve-rollback-baseline", "recover-interrupted-promotion", "validate-research-migration")]
+    [ValidateSet("up", "deploy", "down", "clean", "status", "url", "components", "backup", "backups", "backup-verify", "restore", "reconcile-rollback-baseline", "approve-rollback-baseline", "recover-interrupted-promotion", "validate-research-migration", "radar-readiness", "radar-initialize")]
     [string]$Command = "up",
 
     # For `deploy`, choose individual components. Example:
@@ -29,6 +29,8 @@
 
     # First-ADMIN bootstrap (Feature: automatic first-ADMIN initialization).
     [string]$FirstAdminEmail,
+    # Optional in-memory ADMIN token. Never pass a literal bearer token on a command line.
+    [securestring]$RadarAdminToken,
 
     # On-demand PostgreSQL backup/restore (Feature: manual backup/restore).
     [string]$Backup,
@@ -138,11 +140,13 @@ $ApplicationUrlFile = Join-Path $RuntimeDir "application-url.txt"
 $ImageTagFile = Join-Path $RuntimeDir "last-image-tag.txt"
 $LegacyPortForwardPidFile = Join-Path $RuntimeDir "frontend-port-forward.pid"
 $OpportunityBootstrapMarkerFile = Join-Path $RuntimeDir "initial-opportunity-cycle-triggered.txt"
+$script:RadarAdminAccessToken = $null
 
 # On-demand PostgreSQL backup/restore (Feature: manual backup/restore).
 # Modular scripts under scripts/database/; never auto-invoked.
 Import-Module (Join-Path $ProjectRoot "scripts\database\PostgresBackupCommon.psm1") -Force
 Import-Module (Join-Path $ProjectRoot "scripts\database\RadarBootstrapEligibility.psm1") -Force
+Import-Module (Join-Path $ProjectRoot "scripts\database\RadarDeploymentReadiness.psm1") -Force
 . (Join-Path $ProjectRoot "scripts\database\backup.ps1")
 . (Join-Path $ProjectRoot "scripts\database\list-backups.ps1")
 . (Join-Path $ProjectRoot "scripts\database\verify-backup.ps1")
@@ -1435,6 +1439,9 @@ function Invoke-FirstAdminBootstrapIfNeeded {
                     }
                     Write-Host "============================================================" -ForegroundColor Yellow
                     Write-Host ""
+                    # The just-created account can authorize LOCAL reference-data initialization.
+                    # Its password and bearer token remain in memory; no token is printed or stored.
+                    $script:RadarAdminAccessToken = Get-LocalRadarAdminSession -BaseUrl $IngressApplicationUrl -Email $email -Password $adminBootstrapPassword
                 }
                 elseif ($logs -match "first_admin_bootstrap_outcome=ADMIN_ALREADY_PRESENT") {
                     Write-Host "An ADMIN account already exists; first-ADMIN bootstrap made no changes." -ForegroundColor DarkGray
@@ -1565,16 +1572,16 @@ function Start-Platform {
     Apply-LocalRuntimeNormalization
     Wait-ForDeployments -AllEnabled
     Assert-ImmutableDeploymentImages -Names $selected
-    Invoke-FirstAdminBootstrapIfNeeded
-    Invoke-InitialOpportunityCycleAfterCleanDeploy
-
     $url = Resolve-ApplicationUrl
+    Invoke-FirstAdminBootstrapIfNeeded
+    # Canonical reference initialization only. Never submit a research cycle at startup.
+    Invoke-RadarDeploymentReadiness -Initialize
     Save-SuccessfulFullImageTag
     Remove-OldApplicationImages -Names $selected
 
     Write-Host ""
     Write-Host "============================================================" -ForegroundColor Green
-    Write-Host " AI Investment Platform is ready" -ForegroundColor Green
+    Write-Host " AI Investment Platform and manual Radars are ready" -ForegroundColor Green
     Write-Host "============================================================" -ForegroundColor Green
     Write-Host "Application URL : $url" -ForegroundColor Green
     Write-Host "Namespace       : $Namespace"
@@ -1593,6 +1600,41 @@ function Start-Platform {
     if (-not $NoBrowser) {
         try { Start-Process $url | Out-Null }
         catch { Write-Warning "Unable to open the browser automatically. Open $url manually." }
+    }
+}
+
+function Invoke-RadarDeploymentReadiness {
+    param([switch]$Initialize)
+    Write-Step "Verifying canonical universes and manual Radar readiness"
+    $token = $null
+    $password = $null
+    try {
+        if ($RadarAdminToken) { $token = Convert-SecureStringToPlainText $RadarAdminToken }
+        elseif ($script:RadarAdminAccessToken) { $token = $script:RadarAdminAccessToken }
+        else {
+            $email = if ($FirstAdminEmail) { $FirstAdminEmail } else { Read-Host 'ADMIN email for LOCAL Radar readiness' }
+            $password = Convert-SecureStringToPlainText (Read-Host 'ADMIN password' -AsSecureString)
+            $token = Get-LocalRadarAdminSession -BaseUrl $IngressApplicationUrl -Email $email -Password $password
+            $password = $null
+        }
+        $result = Invoke-LocalRadarPrerequisites -BaseUrl $IngressApplicationUrl -AccessToken $token -Initialize:$Initialize -Verbose
+        foreach ($name in @('Equity', 'Etf')) {
+            $radar = $result.$name
+            Write-Host "$name Radar: $($radar.status); canonical instruments: $($radar.canonical_count)"
+            foreach ($diagnostic in @($radar.codes)) {
+                # Only the fixed machine code is printed, not arbitrary server/exception text.
+                if ($diagnostic.code -cmatch '^[A-Z][A-Z0-9_]{0,79}$') { Write-Host "  $($diagnostic.code)" -ForegroundColor Yellow }
+            }
+        }
+        if (-not $result.Ready) {
+            throw 'Infrastructure is running, but Radar business readiness is incomplete. Inspect the codes above and the Radar readiness panel. Retry .\platform.ps1 radar-initialize after resolving sources/identities; radar-readiness performs checks only. No research was submitted.'
+        }
+        Write-Host 'Canonical universes and dependencies verified. Both Radars accept manual requests; automatic research remains disabled.' -ForegroundColor Green
+    }
+    finally {
+        $password = $null
+        $token = $null
+        $script:RadarAdminAccessToken = $null
     }
 }
 
@@ -3128,6 +3170,8 @@ switch ($Command) {
     "down"          { Stop-Platform }
     "clean"         { Clean-Platform }
     "status"        { Show-Status }
+    "radar-readiness" { Invoke-RadarDeploymentReadiness }
+    "radar-initialize" { Invoke-RadarDeploymentReadiness -Initialize }
     "url"           { Show-ApplicationUrl | Out-Null }
     "backup"        {
         Invoke-PlatformBackup -ProjectRoot $ProjectRoot -Namespace $Namespace -ClusterName $ClusterName -DatabaseConfig $DatabaseConfig | Out-Null

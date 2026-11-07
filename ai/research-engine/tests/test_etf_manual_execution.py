@@ -14,6 +14,7 @@ from app.persistence import SqliteResearchPersistence
 from app.portfolio_orchestration import PortfolioServiceUnavailableError
 from app.settings import Settings
 from test_etf_preflight import ADMIN
+from test_radar_deployment_readiness import ready_deployment
 
 
 @pytest.fixture
@@ -160,7 +161,7 @@ async def test_full_universe_failure_is_durable_and_preserves_results_without_ns
 
 
 @pytest.mark.parametrize('enabled,scheduler,expected', [(False, False, 503), (True, True, 503), (True, False, 202)])
-def test_admin_endpoint_routes_only_explicit_full_universe_gate(monkeypatch, enabled, scheduler, expected):
+def test_admin_endpoint_routes_only_explicit_full_universe_gate(monkeypatch, ready_deployment, enabled, scheduler, expected):
     # Full-universe execution is gated by its OWN flag
     # (research_etf_full_universe_execution_enabled), never by the bounded
     # research_etf_manual_execution_enabled flag -- see
@@ -200,7 +201,7 @@ def test_gate_defaults_disabled_full_universe():
     (False, False, False, 503),  # UNPAUSED, flag off, scheduler also off -> still must fail closed.
     (False, True, True, 202),    # UNPAUSED, flag explicitly on -> production path may proceed.
 ])
-def test_full_universe_gate_enforced_on_every_submission_branch(monkeypatch, recovery_paused, full_universe, scheduler, expected):
+def test_full_universe_gate_enforced_on_every_submission_branch(monkeypatch, ready_deployment, recovery_paused, full_universe, scheduler, expected):
     # Regression for the production-path bypass: full_etf_cycle() used to
     # check research_etf_full_universe_execution_enabled only inside the
     # recovery-paused branch. When recovery_paused=False it routed straight
@@ -236,7 +237,7 @@ def test_full_universe_gate_enforced_on_every_submission_branch(monkeypatch, rec
     (False, True, 202),   # Full-universe flag alone is sufficient on its own.
     (True, True, 202),    # Both enabled: full-universe still works on its own flag.
 ])
-def test_bounded_manual_gate_never_authorizes_full_universe(monkeypatch, bounded, full_universe, expected_full_universe_status):
+def test_bounded_manual_gate_never_authorizes_full_universe(monkeypatch, ready_deployment, bounded, full_universe, expected_full_universe_status):
     import app.main as main
     monkeypatch.setattr(main.settings, 'research_opportunity_recovery_paused', True)
     monkeypatch.setattr(main.settings, 'research_opportunity_scheduler_enabled', False)

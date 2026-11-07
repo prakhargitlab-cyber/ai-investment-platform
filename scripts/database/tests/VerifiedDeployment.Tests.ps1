@@ -31,7 +31,7 @@ Describe 'Get-VerifiedRegistryImage and New-VerifiedDeploymentPatch' {
             $digest = $digests[$name]
             $image = "ai-investment-registry:5000/ai-investment/$name@sha256:$digest"
             $initContainers = @(); if ($name -eq 'research-engine') { $initContainers += @{name = 'wait-for-research-migrations'; image = $image; command = @('python', '-c'); args = @('schema check') } }
-            return [pscustomobject]@{metadata = @{name = $name; namespace = 'ai-investment'; resourceVersion = '123' }; spec = @{template = @{spec = @{
+            return [pscustomobject]@{metadata = @{name = $name; namespace = 'ai-investment'; resourceVersion = '123'; uid = "uid-$name" }; spec = @{template = @{spec = @{
                         containers     = @(@{name = $name; image = $image; env = @(@{name = 'UNRELATED'; value = 'keep' }) }, @{name = 'sidecar'; image = 'unchanged' })
                         initContainers = $initContainers
                     } } } }
@@ -178,6 +178,7 @@ Describe 'Verified deployment orchestration' {
         function Throws([scriptblock]$Body, $Pattern) { try { & $Body } catch { Assert ($_.Exception.Message -like $Pattern) "Unexpected error: $($_.Exception.Message)"; return }; throw "Expected error: $Pattern" }
 
         . (Join-Path (Get-Location) 'scripts/database/rollback-baseline.ps1')
+        . (Join-Path (Get-Location) 'scripts/database/fresh-install-provenance.ps1')
 
         $platformPath = Join-Path (Get-Location) 'platform.ps1'
         $tokens = $null; $errors = $null
@@ -198,7 +199,7 @@ Describe 'Verified deployment orchestration' {
             $digest = $digests[$name]
             $image = "ai-investment-registry:5000/ai-investment/$name@sha256:$digest"
             $initContainers = @(); if ($name -eq 'research-engine') { $initContainers += @{name = 'wait-for-research-migrations'; image = $image; command = @('python', '-c'); args = @('schema check') } }
-            return [pscustomobject]@{metadata = @{name = $name; namespace = 'ai-investment'; resourceVersion = '123' }; spec = @{template = @{spec = @{
+            return [pscustomobject]@{metadata = @{name = $name; namespace = 'ai-investment'; resourceVersion = '123'; uid = "uid-$name" }; spec = @{template = @{spec = @{
                         containers     = @(@{name = $name; image = $image; env = @(@{name = 'UNRELATED'; value = 'keep' }) }, @{name = 'sidecar'; image = 'unchanged' })
                         initContainers = $initContainers
                     } } } }
@@ -278,6 +279,42 @@ Describe 'Verified deployment orchestration' {
             }
             return $best
         }
+        # Registry manifest presence for approved-baseline digests. Default is
+        # 'Present' (existing behaviour); a test lists digests in
+        # $script:MissingManifestDigests to simulate HTTP 404, or sets
+        # $script:ProbeFailure to simulate any other (non-404) failure.
+        function Get-RegistryManifestPresence {
+            param($Name, $Reference)
+            $script:ProbeCalls += "$Name@$Reference"
+            if ($script:ProbeFailure) { throw $script:ProbeFailure }
+            if ($Reference -in @($script:MissingManifestDigests)) { return 'NotFound' }
+            return 'Present'
+        }
+        # Use-time fresh-install re-verification is unit-tested in
+        # FreshInstallProvenance.Tests.ps1; here its verdict is scripted so the
+        # orchestration decision table can be tested in isolation.
+        function Get-VerifiedFreshInstallProvenance {
+            param($RuntimeDir, $Name, $ContainerName, $VerifiedImage, $Deployment)
+            $script:FreshChecks += "$Name/$ContainerName"
+            if ($script:FreshProvenanceImages.ContainsKey("$Name/$ContainerName") -and $script:FreshProvenanceImages["$Name/$ContainerName"] -eq $VerifiedImage) {
+                return [pscustomobject]@{ Path = 'fresh-install-provenance-fixture.json'; RecordedAtUtc = (Get-Date); Image = $VerifiedImage; Tag = 'dev-20261107-181600' }
+            }
+            return $null
+        }
+        # Promotion route: chain walk and live pod/graph checks are unit-tested in
+        # FreshInstallProvenance.Tests.ps1; here their verdicts are scripted.
+        function Test-FreshInstallPromotionChain { param($RuntimeDir, $Name, $ContainerName, $LiveDeploymentUid, $PromotionTag, $RunningImage) $script:ChainChecks += "$Name/$ContainerName/$PromotionTag"; return [bool]$script:FreshAnchor }
+        function Get-FreshInstallWorkloadSnapshotFromDeployment {
+            param($Name, $Deployment)
+            $containers = @{}
+            foreach ($c in @($Deployment.spec.template.spec.containers) + @($Deployment.spec.template.spec.initContainers)) {
+                if (-not $c) { continue }
+                $kind = if ($c.image -match '@sha256:') { 'digest' } else { 'tag' }
+                $containers[$c.name] = [pscustomobject]@{ Kind = $kind; Image = $c.image }
+            }
+            return [pscustomobject]@{ Uid = [string]$Deployment.metadata.uid; Containers = $containers }
+        }
+        function Assert-FreshInstallContainerVerified { param($Name, $Container, $ExpectedImage) if ($script:PodsOutsideGraph) { throw 'Pod digest not in verified OCI image graph' }; return $ExpectedImage }
         function Get-VerifiedRegistryImage {
             param($Name, $Reference)
             $script:RegistryChecks += @{Name = $Name; Reference = $Reference }
@@ -311,6 +348,11 @@ Describe 'Verified deployment orchestration' {
                     'resource-version' { $d.metadata.resourceVersion = $null }
                 }
                 if ($script:MissingDeployment) { throw 'deployment missing' }
+                if ($script:FreshInstallRunning) {
+                    $tagImage = "localhost:5001/ai-investment/${name}:dev-20261107-181600"
+                    $d.spec.template.spec.containers[0].image = $tagImage
+                    if ($name -eq 'research-engine') { $d.spec.template.spec.initContainers[0].image = $tagImage }
+                }
                 if ($script:Patched[$name]) {
                     $spec = $script:Patches[$name].spec.template.spec
                     $d.spec.template.spec.containers[0].image = $spec.containers[0].image
@@ -337,6 +379,9 @@ Describe 'Verified deployment orchestration' {
             $script:RegistryChecks = @(); $script:WrongInitImage = $false; $script:DeploymentFault = ''
             $script:InitRegistryFailure = ''; $script:InitRegistryFailsAfterPreflight = $false; $script:KeepOldInitAfterRollout = $false
             $script:PromotionEvidence = @{}; $script:ApprovedBaselineOverride = @{}; $script:CompleteDeploymentSafetyFail = $false
+            $script:MissingManifestDigests = @(); $script:ProbeFailure = ''; $script:ProbeCalls = @(); $script:FreshChecks = @()
+            $script:FreshProvenanceImages = @{}; $script:FreshAnchor = $false; $script:FreshInstallRunning = $false; $script:ChainChecks = @(); $script:PodsOutsideGraph = $false
+            $script:FreshImage = 'ai-investment-registry:5000/ai-investment/research-engine@sha256:' + ('f' * 64)
         }
     }
 
@@ -542,7 +587,121 @@ Describe 'Verified deployment orchestration' {
         Assert ($patchesAfterSecond -gt $patchesAfterFirst) 'Second deployment was blocked by the stale approved rollback baseline despite durable promotion evidence from the first'
         Assert ($script:PromotionEvidence.Count -eq 2) 'Second deployment did not also record its own promotion evidence'
     }
+
+    # ---- Fresh `up` followed by a protected component deployment ----------
+    # `up` imports images into k3d (tag references) and never publishes them,
+    # so every approved-baseline digest returns HTTP 404. The cases below pin
+    # exactly when that is tolerated and when it must still fail closed.
+    Context 'approved rollback baseline manifest unavailable (HTTP 404) after a fresh install' {
+        BeforeEach {
+            Reset-Deployment
+            $script:FreshInstallRunning = $true
+            $script:MissingManifestDigests = @(
+                'sha256:c9ccb210e81c45a3152079baca8ca939e521340ed23dcace4522748eb98edff3', $script:RunningInitDigest)
+            $script:FreshProvenanceImages = @{
+                'research-engine/research-engine'                       = $script:FreshImage
+                'research-engine/wait-for-research-migrations'          = $script:FreshImage
+            }
+        }
+        It 'proceeds when re-verified fresh-install provenance proves the exact running image, and never touches the baseline' {
+            function Approve-RollbackBaseline { throw 'Approve-RollbackBaseline must never be called automatically' }
+            function Write-AdvancedRollbackBaseline { throw 'Write-AdvancedRollbackBaseline must never be called automatically' }
+            function Approve-RollbackBaselineReconciliation { throw 'reconciliation must never be called automatically' }
+            Deploy-VerifiedRadarComponents @('research-engine')
+            Assert ($script:Patched['research-engine']) 'Deployment blocked despite proven fresh-install provenance'
+            Assert (@($script:FreshChecks).Count -ge 2) 'Provenance was not consulted for both the main and init containers'
+        }
+        It 'records the verified running image -- never the unavailable baseline digest -- as the only rollback target' {
+            Deploy-VerifiedRadarComponents @('research-engine')
+            $rollbackFiles = @($script:Files.Keys | Where-Object { $_ -match 'rollback-review-' })
+            Assert ($rollbackFiles.Count -eq 1) 'Rollback reference file not written'
+            $text = [string]$script:Files[$rollbackFiles[0]]
+            Assert ($text -notmatch 'c9ccb210e81c45a3152079baca8ca939e521340ed23dcace4522748eb98edff3') 'Unavailable baseline digest presented as a rollback target'
+            Assert ($text -match ('f' * 64)) 'Verified running image missing from the rollback reference file'
+        }
+        It 'fails closed before any mutation when no fresh-install provenance exists' {
+            $script:FreshProvenanceImages = @{}
+            Throws { Deploy-VerifiedRadarComponents @('research-engine') } '*not in the registry (HTTP 404)*not proven*NOT a rollback target*'
+            Assert ($script:Patched.Count -eq 0 -and $script:Files.Count -eq 0) 'Mutation occurred without provenance'
+            Assert (@($script:Commands | Where-Object { $_.Program -in @('docker', 'mvn') }).Count -eq 0) 'Build/push occurred without provenance'
+        }
+        It 'fails closed when the provenance record is for a different image than the one running' {
+            $script:FreshProvenanceImages = @{ 'research-engine/research-engine' = 'ai-investment-registry:5000/ai-investment/research-engine@sha256:' + ('a' * 64) }
+            Throws { Deploy-VerifiedRadarComponents @('research-engine') } '*not proven*'
+            Assert ($script:Patched.Count -eq 0) 'Mutation occurred for a mismatched provenance record'
+        }
+        It 'fails closed when only the main container is proven but the init container is not' {
+            $script:FreshProvenanceImages = @{ 'research-engine/research-engine' = $script:FreshImage }
+            Throws { Deploy-VerifiedRadarComponents @('research-engine') } '*wait-for-research-migrations*'
+            Assert ($script:Patched.Count -eq 0) 'Init image trusted by inference from the main container'
+        }
+        It 'does not tolerate any registry failure other than HTTP 404, even with provenance' {
+            $script:ProbeFailure = 'Unexpected registry failure probing research-engine (HTTP status: 500)'
+            Throws { Deploy-VerifiedRadarComponents @('research-engine') } '*HTTP status: 500*'
+            Assert ($script:Patched.Count -eq 0) 'A non-404 failure was tolerated'
+        }
+        It 'does not tolerate a malformed approved-baseline digest, even with provenance' {
+            $script:ApprovedBaselineOverride = @{ 'research-engine' = 'sha256:not-a-digest' }
+            Throws { Deploy-VerifiedRadarComponents @('research-engine') } '*'
+            Assert ($script:Patched.Count -eq 0) 'A malformed baseline digest was tolerated'
+        }
+        It 'does not let provenance rescue a mismatching baseline whose manifest EXISTS' {
+            $script:MissingManifestDigests = @()
+            $script:ApprovedBaselineOverride = @{ 'research-engine' = 'sha256:' + ('d' * 64) }
+            $script:ApprovedInitContainers = @{ 'wait-for-research-migrations' = 'sha256:' + ('d' * 64) }
+            Throws { Deploy-VerifiedRadarComponents @('research-engine') } '*does not match the approved rollback baseline*'
+            Assert ($script:Patched.Count -eq 0) 'Provenance overrode an available, mismatching baseline'
+            Assert (@($script:FreshChecks).Count -eq 0) 'Fresh-install provenance consulted although the baseline manifest exists'
+        }
+        Context 'running image established by promotion evidence (second and later deployments)' {
+            BeforeEach {
+                # Post-promotion state: digest-pinned running image, baseline still 404.
+                $script:FreshInstallRunning = $false
+                $script:ApprovedBaselineOverride = @{ 'research-engine' = 'sha256:' + ('d' * 64) }
+                $script:ApprovedInitContainers = @{ 'wait-for-research-migrations' = 'sha256:' + ('d' * 64) }
+                $script:MissingManifestDigests = @('sha256:' + ('d' * 64))
+                $script:FreshProvenanceImages = @{}
+                $running = 'ai-investment-registry:5000/ai-investment/research-engine@sha256:c9ccb210e81c45a3152079baca8ca939e521340ed23dcace4522748eb98edff3'
+                $initImage = "ai-investment-registry:5000/ai-investment/research-engine@$script:RunningInitDigest"
+                $script:PromotionEvidence['prior-tag'] = @{ Names = @('research-engine'); Images = @{ 'research-engine' = $running }; InitImages = @{ 'wait-for-research-migrations' = @{ component = 'research-engine'; image = $initImage } } }
+            }
+            It 'is accepted only when the full promotion chain back to a fresh-install record verifies' {
+                $script:FreshAnchor = $true
+                $script:WrongInitImage = $false
+                # init container runs RunningInitDigest, main runs c9cc...: they differ, so the init route must refuse
+                Throws { Deploy-VerifiedRadarComponents @('research-engine') } '*wait-for-research-migrations*unestablished*'
+                Assert ($script:Patched.Count -eq 0) 'Mutation despite an init image that differs from the main image'
+                Assert (@($script:ChainChecks).Count -ge 1) 'Chain was not consulted'
+            }
+            It 'is accepted for main and init when both run the same promoted image and the chain verifies' {
+                $same = 'ai-investment-registry:5000/ai-investment/research-engine@sha256:c9ccb210e81c45a3152079baca8ca939e521340ed23dcace4522748eb98edff3'
+                $script:RunningInitDigest = 'sha256:c9ccb210e81c45a3152079baca8ca939e521340ed23dcace4522748eb98edff3'
+                $script:PromotionEvidence['prior-tag'].InitImages['wait-for-research-migrations'].image = $same
+                $script:ApprovedInitContainers = @{ 'wait-for-research-migrations' = 'sha256:' + ('d' * 64) }
+                $script:FreshAnchor = $true
+                Deploy-VerifiedRadarComponents @('research-engine')
+                Assert ($script:Patched['research-engine']) 'Valid chained promotion evidence was not accepted'
+            }
+            It 'is refused when the chain is broken or unanchored' {
+                $same = 'ai-investment-registry:5000/ai-investment/research-engine@sha256:c9ccb210e81c45a3152079baca8ca939e521340ed23dcace4522748eb98edff3'
+                $script:RunningInitDigest = 'sha256:c9ccb210e81c45a3152079baca8ca939e521340ed23dcace4522748eb98edff3'
+                $script:PromotionEvidence['prior-tag'].InitImages['wait-for-research-migrations'].image = $same
+                $script:FreshAnchor = $false
+                Throws { Deploy-VerifiedRadarComponents @('research-engine') } '*unestablished*'
+                Assert ($script:Patched.Count -eq 0 -and $script:Files.Count -eq 0) 'Unchained promotion evidence was accepted'
+            }
+            It 'is refused when a live pod runs outside the verified graph' {
+                $same = 'ai-investment-registry:5000/ai-investment/research-engine@sha256:c9ccb210e81c45a3152079baca8ca939e521340ed23dcace4522748eb98edff3'
+                $script:RunningInitDigest = 'sha256:c9ccb210e81c45a3152079baca8ca939e521340ed23dcace4522748eb98edff3'
+                $script:PromotionEvidence['prior-tag'].InitImages['wait-for-research-migrations'].image = $same
+                $script:FreshAnchor = $true; $script:PodsOutsideGraph = $true
+                Throws { Deploy-VerifiedRadarComponents @('research-engine') } '*unestablished*'
+                Assert ($script:Patched.Count -eq 0) 'Mutation despite pods outside the verified graph'
+            }
+        }
+    }
 }
+
 Describe 'Assert-ResumeAudit (generalized interrupted-deployment resume)' {
     BeforeAll {
         function Assert($Condition, $Message) { if (-not $Condition) { throw $Message } }

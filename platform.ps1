@@ -1,5 +1,5 @@
 ﻿param(
-    [ValidateSet("up", "deploy", "down", "clean", "status", "url", "components", "backup", "backups", "backup-verify", "restore", "reconcile-rollback-baseline", "approve-rollback-baseline", "recover-interrupted-promotion", "validate-research-migration", "radar-readiness", "radar-initialize")]
+    [ValidateSet("up", "deploy", "down", "clean", "status", "url", "components", "backup", "backups", "backup-verify", "restore", "reconcile-rollback-baseline", "approve-rollback-baseline", "record-fresh-image-provenance", "recover-interrupted-promotion", "validate-research-migration", "radar-readiness", "radar-initialize")]
     [string]$Command = "up",
 
     # For `deploy`, choose individual components. Example:
@@ -45,6 +45,12 @@
     [switch]$AuthorizeRollbackBaselineReconciliation,
     [string]$RollbackBaselineCandidatePath,
     [switch]$AuthorizeRollbackBaselineApproval,
+
+    # `record-fresh-image-provenance`: verify (and, only with BOTH switches,
+    # publish) the images a fresh `up` imported into k3d, then record
+    # re-verifiable provenance. Never touches the approved rollback baseline.
+    [switch]$PublishFreshImages,
+    [switch]$AuthorizeFreshImagePublication,
 
     # One-time interrupted-promotion recovery (never deploys/builds/patches;
     # see Invoke-InterruptedPromotionRecovery in rollback-baseline.ps1).
@@ -152,6 +158,7 @@ Import-Module (Join-Path $ProjectRoot "scripts\database\RadarDeploymentReadiness
 . (Join-Path $ProjectRoot "scripts\database\verify-backup.ps1")
 . (Join-Path $ProjectRoot "scripts\database\restore.ps1")
 . (Join-Path $ProjectRoot "scripts\database\rollback-baseline.ps1")
+. (Join-Path $ProjectRoot "scripts\database\fresh-install-provenance.ps1")
 . (Join-Path $ProjectRoot "scripts\database\validate-research-migration.ps1")
 
 $DatabaseConfig = @{
@@ -2811,18 +2818,24 @@ function Deploy-VerifiedRadarComponentsCore {
         #      -- never trusted from its recorded digest string alone.
         # A running image matching EITHER source is trusted; matching
         # neither fails closed before any mutation, naming both sources.
-        $rollbackImage = Get-VerifiedRegistryImage $name $rollback[$name]
+        # A baseline manifest that the registry reports as HTTP 404 is
+        # "unavailable" (not an executable rollback target), never silently
+        # verified. Malformed digests, any other HTTP status and any failure
+        # verifying an existing manifest graph still throw here.
+        $rollbackState = Resolve-RollbackBaselineRegistryImage -Name $name -Label $name -Digest $rollback[$name]
+        $rollbackImage = $rollbackState.Image
         $promotionEvidence = Get-LatestVerifiedPromotionEvidence -RuntimeDir $RuntimeDir -Name $name
         $initName = $null
         $initRollbackImage = $null
+        $initRollbackState = $null
         $initPromotionImage = $null
         if ($name -eq 'research-engine') {
             # The running migration-wait image has its own approval. Never
             # infer approval from the main image, even when the digests agree.
             $initName = 'wait-for-research-migrations'
             $initDigest = if ($approvedBaseline.InitContainers) { $approvedBaseline.InitContainers[$initName] } else { $null }
-            Assert-ValidRollbackDigest -Name "init container '$initName'" -Digest $initDigest
-            $initRollbackImage = Get-VerifiedRegistryImage $name $initDigest
+            $initRollbackState = Resolve-RollbackBaselineRegistryImage -Name $name -Label "init container '$initName'" -Digest $initDigest
+            $initRollbackImage = $initRollbackState.Image
             if ($promotionEvidence -and $promotionEvidence.InitImage -and $promotionEvidence.InitImage.ContainerName -eq $initName) {
                 $initPromotionImage = $promotionEvidence.InitImage.Image
             }
@@ -2846,7 +2859,17 @@ function Deploy-VerifiedRadarComponentsCore {
             $isInit = $container.name -ne $name
             $trustedRollback = if ($isInit) { $initRollbackImage } else { $rollbackImage }
             $trustedPromotion = if ($isInit) { $initPromotionImage } elseif ($promotionEvidence) { $promotionEvidence.Image } else { $null }
-            if ($current -eq $trustedRollback) {
+            $baselineState = if ($isInit) { $initRollbackState } else { $rollbackState }
+            if (-not $baselineState.Available) {
+                # The approved baseline image is gone from the registry (HTTP 404).
+                # Only a re-verified fresh-install provenance record for the
+                # EXACT running image (or promotion evidence chained to one)
+                # may establish the running image. Throws before any mutation.
+                $promotionTag = if ($promotionEvidence) { $promotionEvidence.Tag } else { $null }
+                $trust = Resolve-UnavailableBaselineTrust -RuntimeDir $RuntimeDir -Name $name -ContainerName $container.name -VerifiedImage $current -Deployment $deployment -PromotionImage $trustedPromotion -PromotionTag $promotionTag -MainVerifiedImage $containerImages[$name] -BaselineDigest $baselineState.Digest
+                $containerImages[$container.name] = $current
+                Write-Warning "Approved rollback baseline v$($approvedBaseline.BaselineVersion) image $($baselineState.Digest) for $name/$($container.name) is NOT in the registry ($($baselineState.Reason)); it is NOT an executable rollback target and is left unchanged. The running image $current is established by $($trust.Basis) ($($trust.Detail)). The only rollback target for this deployment is that verified running image (see the rollback file). Baseline approval remains a separate, explicitly-authorized action."
+            } elseif ($current -eq $trustedRollback) {
                 $containerImages[$container.name] = $current
             } elseif ($trustedPromotion -and $current -eq $trustedPromotion) {
                 $containerImages[$container.name] = $current
@@ -3200,6 +3223,9 @@ switch ($Command) {
     }
     "approve-rollback-baseline" {
         Invoke-PlatformApproveRollbackBaseline -ProjectRoot $ProjectRoot -RollbackBaselineCandidatePath $RollbackBaselineCandidatePath -AuthorizeRollbackBaselineApproval:$AuthorizeRollbackBaselineApproval
+    }
+    "record-fresh-image-provenance" {
+        Invoke-PlatformRecordFreshImageProvenance -RuntimeDir $RuntimeDir -Component $Component -PublishFreshImages:$PublishFreshImages -AuthorizeFreshImagePublication:$AuthorizeFreshImagePublication
     }
     "recover-interrupted-promotion" {
         Invoke-PlatformRecoverInterruptedPromotion -ProjectRoot $ProjectRoot -RuntimeDir $RuntimeDir -RecoveryTag $RecoveryTag -RecoveryComponent $RecoveryComponent -AuthorizeRecovery:$AuthorizeRecovery

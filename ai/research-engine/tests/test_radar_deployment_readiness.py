@@ -89,6 +89,36 @@ async def test_ready_reads_only_and_does_not_require_existing_market_evidence(de
 
 
 @pytest.mark.asyncio
+async def test_old_universe_failure_cannot_override_current_ready_or_hide_published_research(dependencies):
+    repository, source, _ = dependencies
+    store = repository.persistence
+    failed_id = '00000000-0000-0000-0000-000000000801'
+    published_id = '00000000-0000-0000-0000-000000000802'
+    store.create_cycle_run(failed_id, {}, market='ETF')
+    assert store.claim_cycle_run(failed_id, 'synthetic-former-worker')
+    store.update_cycle_run(failed_id, 'synthetic-former-worker', status='FAILED',
+                           error_code='ETF_CANONICAL_UNIVERSE_EMPTY')
+    published = {'cycle_id': published_id, 'candidates': [], 'synthetic_fixture': True}
+    store.save_etf_radar_cycle(published_id, 'fixture', 'fixture-correlation', NOW, published)
+    canonical = canonical_ready()
+    canonical['etf']['canonical_count'] = 359
+    source.radar_deployment_readiness.return_value = canonical
+    before = list(store._connection.iterdump())
+    changes = store._connection.total_changes
+
+    result = await readiness(dependencies)
+
+    assert result['radars']['ETF'] == {
+        'status': 'READY', 'canonical_count': 359, 'codes': [],
+        'can_submit': True, 'active_cycle_id': None,
+    }
+    assert store.cycle_run(failed_id)['error_code'] == 'ETF_CANONICAL_UNIVERSE_EMPTY'
+    assert store.latest_etf_radar_cycle() == published
+    assert list(store._connection.iterdump()) == before
+    assert store._connection.total_changes == changes
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('status,code,retryable', [
     ('INITIALIZING', 'ETF_INITIALIZATION_IN_PROGRESS', True),
     ('BLOCKED', 'ETF_INITIALIZATION_REQUIRED', False),

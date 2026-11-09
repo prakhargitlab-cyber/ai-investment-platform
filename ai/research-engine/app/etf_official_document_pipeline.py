@@ -45,7 +45,8 @@ class AcquisitionPipelineResult:
 class EtfOfficialDocumentAcquisitionPipeline:
     def __init__(self, approved_sources: ApprovedSourceRegistry, settings: Settings, *,
                  fetcher: BoundedOfficialDocumentFetcher | None = None,
-                 document_registry: OfficialDocumentRegistry | None = None, clock=None):
+                 document_registry: OfficialDocumentRegistry | None = None, clock=None,
+                 run_blocking=None, fence=None):
         if approved_sources.instrument_count() > MAX_BOUNDED_INSTRUMENTS:
             raise ValueError("BOUNDED_ROLLOUT_INSTRUMENT_LIMIT_EXCEEDED")
         self._approved_sources = approved_sources
@@ -53,19 +54,22 @@ class EtfOfficialDocumentAcquisitionPipeline:
         self._fetcher = fetcher or BoundedOfficialDocumentFetcher(approved_sources, settings, clock=clock)
         self._document_registry = document_registry if document_registry is not None else OfficialDocumentRegistry()
         self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._run_blocking = run_blocking
+        self._fence = fence
 
     @classmethod
     def for_canonical_universe(cls, approved_sources: ApprovedSourceRegistry,
                                canonical_etfs: list[dict], settings: Settings, *,
                                document_registry: OfficialDocumentRegistry | None = None,
-                               clock=None):
+                               clock=None, run_blocking=None, fence=None):
         """Build this bounded pipeline for the current deployment's ETF UUIDs.
 
         Only explicitly reviewed ISIN/ticker pairs are rebound. Unmatched
         sources are omitted; auth-required source restrictions remain intact.
         """
         current_sources = bind_approved_sources_to_canonical_universe(approved_sources, canonical_etfs)
-        return cls(current_sources, settings, document_registry=document_registry, clock=clock)
+        return cls(current_sources, settings, document_registry=document_registry, clock=clock,
+                   run_blocking=run_blocking, fence=fence)
 
     async def acquire(self, persistence, profile: EtfResearchProfile, url: str) -> AcquisitionPipelineResult:
         if not self._settings.research_etf_official_document_fetch_enabled:
@@ -107,12 +111,17 @@ class EtfOfficialDocumentAcquisitionPipeline:
         except ValueError as exc:
             return AcquisitionPipelineResult("FETCH_FAILED", f"REGISTRATION_REJECTED:{exc}", url=url)
 
-        try:
-            results = ingest_etf_facts_from_document(
+        def ingest():
+            # Identity validation and result selection read the same connection
+            # as persistence; dispatch the entire operation, not just its writes.
+            return ingest_etf_facts_from_document(
                 persistence, profile, fetch_result.normalized_text,
                 document_url=source.document_url, registry=self._document_registry,
-                clock=self._clock, include_tracking=True,
+                clock=self._clock, include_tracking=True, fence=self._fence,
             )
+
+        try:
+            results = await self._run_blocking(ingest) if self._run_blocking is not None else ingest()
         except ValueError as exc:
             return AcquisitionPipelineResult("FETCH_FAILED", f"INGESTION_REJECTED:{exc}", url=url)
 

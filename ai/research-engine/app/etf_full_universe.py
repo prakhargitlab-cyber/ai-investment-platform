@@ -554,7 +554,9 @@ async def run_full_etf_cycle(repository, orchestrator, *, checkpoint, cycle_id, 
                 [item['canonical'] for item in selection['universe'] if item['canonical']],
             )
             pipeline = (None if document_acquirer is not None else
-                        EtfOfficialDocumentAcquisitionPipeline(approved, repository.settings, clock=now))
+                        EtfOfficialDocumentAcquisitionPipeline(approved, repository.settings, clock=now,
+                            run_blocking=repository._run_blocking_persistence,
+                            fence=(checkpoint.cycle_id, checkpoint.owner_id)))
             # Only the exact reviewed sources (max two instruments) are attempted.
             for source in approved.all_sources():
                 isin = source.isin

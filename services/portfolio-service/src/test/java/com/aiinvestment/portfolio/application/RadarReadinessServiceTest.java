@@ -63,6 +63,21 @@ class RadarReadinessServiceTest {
         assertThat(restarted.etf().status()).isEqualTo("READY");
         assertThat(restarted.etf().codes()).isEmpty();
     }
+    @Test void completed359SnapshotIsReadyEvenWhenAnOldOutcomeCodeRemains() {
+        var etfs=synthetic359Etfs();
+        var all=new ArrayList<>(etfs); all.add(equity);
+        rows(all.toArray(InstrumentMasterEntity[]::new));
+        when(initialization.state()).thenReturn(new RadarInitializationStore.State(
+                "COMPLETED","previous-owner",359,SYNTHETIC_359_DIGEST,"ETF_SECURITY_MASTER_UNAVAILABLE"));
+
+        var result=service.readiness();
+
+        assertThat(result.equity()).isEqualTo(new RadarReadinessService.Market("READY",1,List.of()));
+        assertThat(result.etf()).isEqualTo(new RadarReadinessService.Market("READY",359,List.of()));
+        assertThat(result.etf_initialization_allowed()).isTrue();
+        verify(initialization).state(); verifyNoMoreInteractions(initialization);
+        verify(bootstrap).lease(); verifyNoMoreInteractions(bootstrap);
+    }
     @Test void deletedCandidateAfterInitializationBlocksReadiness() {
         rows(equity,etf);
         var second=master("INF732E01045","JUNIORBEES",AssetType.ETF);
@@ -160,5 +175,17 @@ class RadarReadinessServiceTest {
     }
     static CanonicalIdentityBootstrapStore.Lease lease(String owner,boolean active,boolean loaded) {
         return new CanonicalIdentityBootstrapStore.Lease(owner,active?Instant.now().plusSeconds(300):Instant.EPOCH,loaded?Instant.now():null);
+    }
+    // Synthetic identities only. Digest independently calculated from the fixed 359 sorted ISIN:symbol lines.
+    static final String SYNTHETIC_359_DIGEST="5548321700dd2abe87c5c0741ce005a86ca69c3284722cd9f0bca0249ddcc2e0";
+    static List<InstrumentMasterEntity> synthetic359Etfs() {
+        var result=new ArrayList<InstrumentMasterEntity>();
+        for (int index=1;index<=359;index++) {
+            String stem=String.format(Locale.ROOT,"INF%08d",index);
+            String isin=java.util.stream.IntStream.range(0,10).mapToObj(d -> stem+d)
+                    .filter(RadarCanonicalIdentity::validIsin).findFirst().orElseThrow();
+            result.add(master(isin,String.format(Locale.ROOT,"FIXTURE%04d",index),AssetType.ETF));
+        }
+        return result;
     }
 }

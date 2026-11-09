@@ -2,6 +2,7 @@ package com.aiinvestment.portfolio.application;
 
 import com.aiinvestment.portfolio.infrastructure.persistence.*;
 import com.aiinvestment.shared.domain.AssetType;
+import com.aiinvestment.portfolio.api.RadarReadinessController;
 import org.junit.jupiter.api.*;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.domain.EntityScan;
@@ -118,6 +119,37 @@ class NseEtfInitializationPersistenceTest {
         mappings.deleteAll(mappings.findByInstrumentId(etf.getInstrumentId())); masters.deleteById(etf.getInstrumentId());
         assertThat(restarted.readiness().etf().status()).isEqualTo("BLOCKED");
         verifyNoInteractions(officialEtfs,officialSecurities);
+    }
+    @Test void completed359SnapshotStaysReadyInHttpResponseDespitePastResearchCycleFailures() throws Exception {
+        var etfs=RadarReadinessServiceTest.synthetic359Etfs();
+        var all=new ArrayList<>(etfs); all.add(RadarReadinessServiceTest.master("INE009A01021","EQUITY",AssetType.EQUITY));
+        masters.saveAllAndFlush(all);
+        mappings.saveAllAndFlush(all.stream().map(RadarReadinessServiceTest::mapping).toList());
+        jdbc.update("UPDATE portfolio.radar_initialization_state SET status='COMPLETED',expected_count=359,identity_digest=?,outcome_code='ETF_INITIALIZATION_COMPLETED' WHERE market='ETF'",
+                RadarReadinessServiceTest.SYNTHETIC_359_DIGEST);
+        // Research-cycle failures are separate persisted evidence, never initialization state.
+        jdbc.execute("CREATE SCHEMA IF NOT EXISTS research");
+        jdbc.execute("CREATE TABLE IF NOT EXISTS research.global_opportunity_cycle_run(cycle_id VARCHAR(36) PRIMARY KEY,market VARCHAR(16),status VARCHAR(24),error_code VARCHAR(80))");
+        jdbc.update("INSERT INTO research.global_opportunity_cycle_run VALUES (?,?,?,?)",UUID.randomUUID().toString(),"ETF","FAILED","ETF_CANONICAL_UNIVERSE_EMPTY");
+        var previousCycles=jdbc.queryForList("SELECT * FROM research.global_opportunity_cycle_run");
+        var beforeState=jdbc.queryForList("SELECT * FROM portfolio.radar_initialization_state");
+        var apply=mock(NseEtfUniverseApplyService.class);
+        var mvc=org.springframework.test.web.servlet.setup.MockMvcBuilders
+                .standaloneSetup(new RadarReadinessController(readiness,apply)).build();
+
+        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                .get("/api/v1/market-universe/india/radars/readiness")
+                .header("X-AIP-User-Id","00000000-0000-0000-0000-000000000777")
+                .header("X-AIP-User-Issuer","test").header("X-AIP-User-Subject","synthetic-reader")
+                .header("X-AIP-User-Roles","USER"))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.equity.status").value("READY"))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.etf.status").value("READY"))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.etf.canonical_count").value(359))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.etf.codes").isEmpty());
+        assertThat(jdbc.queryForList("SELECT * FROM portfolio.radar_initialization_state")).isEqualTo(beforeState);
+        assertThat(jdbc.queryForList("SELECT * FROM research.global_opportunity_cycle_run")).isEqualTo(previousCycles);
+        verifyNoInteractions(officialEtfs,officialSecurities,apply);
     }
     @Test void officialSecurityOutagePersistsAcrossRestartWithoutMutation() {
         save("INF204KB14I2","NIFTYBEES",AssetType.EQUITY);

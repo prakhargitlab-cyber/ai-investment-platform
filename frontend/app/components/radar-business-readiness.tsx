@@ -45,6 +45,9 @@ export function RadarBusinessReadinessPanel({ kind, roles, state, initialization
   const [actionMessage, setActionMessage] = useState<string | null>(null);
   const initializationPending = useRef(false);
   const label = kind === "ETF" ? "ETF" : "Equity";
+  const readinessLabel = kind === "ETF"
+    ? "Current ETF canonical initialization and run readiness"
+    : `${label} run readiness`;
   const canInitialize = kind === "ETF" && roles.includes("ADMIN") && !state.loading && !state.failed
     && !initializationBlocked && state.readiness !== null && state.readiness.status !== "READY"
     && !state.readiness.active_cycle_id && state.readiness.codes.some(item => INITIALIZATION_CODES.has(item.code));
@@ -69,11 +72,13 @@ export function RadarBusinessReadinessPanel({ kind, roles, state, initialization
       state.retry();
     }
   };
-  return <div className="broker-note radar-business-readiness" aria-label={`${label} run readiness`}>
-    <p role="status" aria-live="polite"><strong>{label} run readiness: </strong>
+  return <div className="broker-note radar-business-readiness" aria-label={readinessLabel}>
+    <p role="status" aria-live="polite"><strong>{readinessLabel}: </strong>
       {state.loading ? "Checking initialization…" : state.failed ? "Unavailable"
         : state.readiness?.status.toLowerCase() ?? "Unavailable"}
     </p>
+    {kind === "ETF" ? <p>This current check covers canonical reference identities and whether a research cycle can start.
+      Research evidence and entry readiness are recorded separately with the published results.</p> : null}
     {state.failed ? <p role="alert">Readiness could not be verified. Run remains disabled. <code>RADAR_READINESS_UNAVAILABLE</code></p> : null}
     {!state.loading && state.readiness ? <>
       <p>{state.readiness.canonical_count === null ? "Canonical count unavailable."

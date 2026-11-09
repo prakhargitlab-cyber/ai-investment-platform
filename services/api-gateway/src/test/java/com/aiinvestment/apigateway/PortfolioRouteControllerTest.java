@@ -60,6 +60,63 @@ class PortfolioRouteControllerTest {
     }
 
     @Test
+    void readinessUsesDistinctBackendsRejectsInvalidAuthAndDoesNotReuseOldResponses() throws Exception {
+        AtomicInteger portfolioCalls = new AtomicInteger();
+        AtomicInteger researchCalls = new AtomicInteger();
+        AtomicReference<String> researchStatus = new AtomicReference<>("FAILED");
+        byte[] canonicalReady = "{\"equity\":{\"status\":\"READY\",\"canonical_count\":1,\"codes\":[]},\"etf\":{\"status\":\"READY\",\"canonical_count\":359,\"codes\":[]},\"etf_initialization_allowed\":true}"
+                .getBytes(StandardCharsets.UTF_8);
+        startServer(exchange -> {
+            portfolioCalls.incrementAndGet();
+            assertThat(exchange.getRequestURI().getPath()).isEqualTo("/api/v1/market-universe/india/radars/readiness");
+            assertThat(exchange.getRequestHeaders().getFirst("X-AIP-User-Roles")).isEqualTo("USER");
+            writeResponse(exchange, 200, "application/json", canonicalReady);
+        });
+        var research = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        research.createContext("/", exchange -> {
+            try (exchange) {
+                researchCalls.incrementAndGet();
+                assertThat(exchange.getRequestURI().getPath()).isEqualTo("/api/v1/research/radars/readiness");
+                writeResponse(exchange, 200, "application/json",
+                        ("{\"status\":\"" + researchStatus.get() + "\",\"radars\":{}}").getBytes(StandardCharsets.UTF_8));
+            }
+        });
+        research.start();
+        try {
+            String portfolioUrl = "http://127.0.0.1:" + server.getAddress().getPort();
+            String researchUrl = "http://127.0.0.1:" + research.getAddress().getPort();
+            String secret = "synthetic-readiness-routing-secret-at-least-32";
+            var controller = new PortfolioRouteController(portfolioUrl, portfolioUrl, portfolioUrl,
+                    portfolioUrl, portfolioUrl, researchUrl, portfolioUrl);
+            var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(controller)
+                    .addFilters(new GatewayAuthenticationFilter(new GatewayAuthProperties("test", secret))).build();
+            String token = new com.aiinvestment.shared.web.auth.HmacJwtService(secret).issue(
+                    new com.aiinvestment.shared.web.auth.JwtClaims("test", "reader", "reader@example.test", "Reader",
+                            List.of("USER"), java.time.Instant.now().plusSeconds(300)));
+            for (String path : List.of("/api/v1/market-universe/india/radars/readiness", "/api/v1/research/radars/readiness")) {
+                for (String authorization : List.of("", "Bearer malformed.token")) {
+                    mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(path)
+                            .header("Authorization", authorization).header("X-AIP-User-Roles", "ADMIN"))
+                            .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isUnauthorized());
+                }
+            }
+            assertThat(portfolioCalls.get()).isZero(); assertThat(researchCalls.get()).isZero();
+            for (String state : List.of("FAILED", "READY")) {
+                researchStatus.set(state);
+                mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/api/v1/research/radars/readiness")
+                        .header("Authorization", "Bearer " + token))
+                        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk())
+                        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.status").value(state));
+                mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/api/v1/market-universe/india/radars/readiness")
+                        .header("Authorization", "Bearer " + token).header("X-AIP-User-Roles", "ADMIN"))
+                        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk())
+                        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.content().bytes(canonicalReady));
+            }
+            assertThat(portfolioCalls.get()).isEqualTo(2); assertThat(researchCalls.get()).isEqualTo(2);
+        } finally { research.stop(0); }
+    }
+
+    @Test
     void initializationForwardsOnlyVerifiedRolesAndPreservesBackendAdminRefusal() throws Exception {
         AtomicInteger downstreamCalls = new AtomicInteger();
         AtomicReference<String> seenRole = new AtomicReference<>();

@@ -1419,7 +1419,14 @@ export function EtfRadar({ roles = [] }: { roles?: string[] } = {}) {
         <RadarBusinessReadinessPanel kind="ETF" roles={roles} state={businessReadiness} initializationBlocked={running || starting} />
         {actionError ? <p role="alert">{actionError}</p> : null}
         {activeCycle ? (
-          <>
+          <section aria-label={running ? "Active ETF research cycle" : "Recorded ETF research cycle"}>
+            <h3>{running ? "Active ETF research cycle" : "Recorded ETF research cycle"}</h3>
+            {!running ? <p>This recorded cycle outcome describes that execution. The current canonical initialization
+              and run readiness check is shown above; evidence readiness is recorded with published research below.</p> : null}
+            {!running && activeCycle.updatedAt && Number.isFinite(Date.parse(activeCycle.updatedAt)) ?
+              <p>Cycle outcome updated: <time dateTime={activeCycle.updatedAt}>{new Date(activeCycle.updatedAt).toLocaleString()}</time></p> : null}
+            {activeCycle.status === "FAILED" && activeCycle.errorCode ?
+              <p>Recorded failure code: <code>{activeCycle.errorCode}</code></p> : null}
             <RadarProgressPanel
               radarType="ETF"
               cycleId={activeCycle.cycleId}
@@ -1465,7 +1472,7 @@ export function EtfRadar({ roles = [] }: { roles?: string[] } = {}) {
                 those final stages have no trustworthy instrument counters.
               </p>
             ) : null}
-          </>
+          </section>
         ) : null}
       </Card>
       {status === "error" ? (

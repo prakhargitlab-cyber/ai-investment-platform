@@ -14,16 +14,16 @@ def calls(provider):
 
 
 @pytest.mark.asyncio
-async def test_empty_store_requests_five_years_in_bounded_oldest_first_windows(etf_repo):
+async def test_empty_store_requests_five_years_in_bounded_recent_first_windows(etf_repo):
     cp = await checkpoint(etf_repo)
     provider = SimpleNamespace(closes=AsyncMock(return_value=[]))
     await _ensure_etf_history(etf_repo, META, now=NOW, checkpoint=cp, provider=provider)
     windows = calls(provider)
     assert len(windows) >= 3
-    assert windows == sorted(windows) and windows[0][0] >= (NOW - timedelta(days=ETF_HISTORY_TARGET_DAYS)).date()
+    assert windows == sorted(windows, reverse=True) and windows[0][0] >= (NOW - timedelta(days=ETF_HISTORY_TARGET_DAYS)).date()
     assert all((end - start).days <= ETF_HISTORY_WINDOW_DAYS for start, end in windows)
-    assert all(a_end == b_start for (_, a_end), (b_start, _) in zip(windows, windows[1:]))
-    assert (NOW.date() - windows[0][0]).days > 4 * 365
+    assert all(next_end == previous_start for (previous_start, _), (_, next_end) in zip(windows, windows[1:]))
+    assert (NOW.date() - windows[-1][0]).days > 4 * 365
 
 
 @pytest.mark.asyncio
@@ -46,3 +46,59 @@ async def test_unavailable_prefix_is_not_requested_again_once_earliest_data_is_s
     provider = SimpleNamespace(closes=AsyncMock(return_value=[]))
     result = await _ensure_etf_history(etf_repo, META, now=NOW, checkpoint=cp, provider=provider)
     assert result["status"] == "SUFFICIENT_EXISTING_HISTORY" and provider.closes.await_count == 0
+
+@pytest.mark.asyncio
+async def test_recent_history_survives_older_provider_failure(etf_repo, monkeypatch):
+    """Persist recent verified bars; retain failure when older Yahoo history fails."""
+    from uuid import UUID
+    import app.etf_full_universe as module
+
+    cp = await checkpoint(etf_repo)
+    key = UUID(str(META["globalInstrumentId"]))
+    schedules = etf_repo.persistence.load_market_schedules({"NSE"})
+    requests = []
+
+    async def fake_acquire(repository, row, *, now, checkpoint,
+                           provider=None, start=None, end=None):
+        requests.append((start.date(), end.date()))
+
+        if len(requests) == 1:
+            # Simulate a successful recent-window acquisition using
+            # the actual persistence store, not an in-memory counter.
+            sessions = completed_sessions(
+                "NSE", schedules, [],
+                start.date(), end.date(), now
+            )
+            day = next(day for day, _ in sessions)
+
+            repository.persistence.upsert_daily_market_bars([
+                etf_bar(day, now)
+            ])
+            return {
+                "status": "SUCCESS_WITH_DATA",
+                "provider": "YAHOO_FINANCE",
+                "observations": 1,
+            }
+
+        return {
+            "status": "TECHNICAL_FAILURE",
+            "provider": "YAHOO_FINANCE",
+            "reason": "YFPricesMissingError",
+            "observations": 0,
+        }
+
+    monkeypatch.setattr(module, "acquire_etf_history", fake_acquire)
+
+    result = await _ensure_etf_history(
+        etf_repo, META, now=NOW, checkpoint=cp
+    )
+
+    assert len(requests) == 2
+    assert requests[0][0] > requests[1][0]
+    assert result["status"] == "TECHNICAL_FAILURE"
+    assert result["reason"] == "YFPricesMissingError"
+    assert result["observations"] == 1
+
+    persisted = etf_repo.persistence.load_daily_market_bars({key})
+    assert len(persisted) == 1
+    assert requests[0][0] <= persisted[0].trading_date < requests[0][1]

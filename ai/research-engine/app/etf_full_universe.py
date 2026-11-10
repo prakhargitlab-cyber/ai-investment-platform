@@ -316,7 +316,7 @@ async def _ensure_etf_history(repository, row, *, now, checkpoint, provider=None
             window_end = min(gap_end, gap_start + timedelta(days=ETF_HISTORY_WINDOW_DAYS))
             windows.append((gap_start, window_end))
             gap_start = window_end
-    for start, end in windows:
+    for start, end in reversed(windows):
         # The same persisted request ceiling covers Yahoo as well as NSE.
         if before_request is not None:
             await before_request()

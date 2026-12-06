@@ -59,7 +59,7 @@ async def test_recent_history_survives_older_provider_failure(etf_repo, monkeypa
     requests = []
 
     async def fake_acquire(repository, row, *, now, checkpoint,
-                           provider=None, start=None, end=None):
+                           provider=None, start=None, end=None, acquisition_context=None):
         requests.append((start.date(), end.date()))
 
         if len(requests) == 1:

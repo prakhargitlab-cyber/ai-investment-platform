@@ -157,6 +157,56 @@ class PortfolioRouteControllerTest {
     }
 
     @Test
+    void etfRadarCancelDeleteReachesResearchEngineWithOriginalMethodPathAndVerifiedRole() throws Exception {
+        AtomicInteger downstreamCalls = new AtomicInteger();
+        AtomicReference<String> seenMethod = new AtomicReference<>();
+        AtomicReference<String> seenPath = new AtomicReference<>();
+        AtomicReference<String> seenRole = new AtomicReference<>();
+        startServer(exchange -> {
+            downstreamCalls.incrementAndGet();
+            seenMethod.set(exchange.getRequestMethod());
+            seenPath.set(exchange.getRequestURI().getPath());
+            seenRole.set(exchange.getRequestHeaders().getFirst("X-AIP-User-Roles"));
+            // Synthetic stand-in for research-engine: DELETE is ADMIN-only, any other method is not routed there.
+            int code = !"DELETE".equals(seenMethod.get()) ? 405 : "ADMIN".equals(seenRole.get()) ? 200 : 403;
+            writeResponse(exchange, code, "application/json", "{\"status\":\"CANCEL_REQUESTED\"}".getBytes(StandardCharsets.UTF_8));
+        });
+        String local = "http://127.0.0.1:" + server.getAddress().getPort();
+        String secret = "synthetic-etf-cancel-routing-secret-at-least-32";
+        var controller = new PortfolioRouteController(local, local, local, local, local, local, local);
+        var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(controller)
+                .addFilters(new GatewayAuthenticationFilter(new GatewayAuthProperties("test", secret))).build();
+        String path = "/api/v1/etf-radar/cycles/0058381b-c212-47c5-bc42-d8ba0f85e73f/cancel";
+
+        // Unauthenticated callers never reach research-engine, even with a spoofed role header.
+        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete(path).header("X-AIP-User-Roles", "ADMIN"))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isUnauthorized());
+        assertThat(downstreamCalls.get()).isZero();
+
+        // A verified non-admin is forwarded with its own role (spoofed ADMIN header discarded) and refused downstream.
+        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete(path)
+                .header("Authorization", "Bearer " + etfCancelJwt(secret, "USER")).header("X-AIP-User-Roles", "ADMIN"))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isForbidden());
+        assertThat(seenRole.get()).isEqualTo("USER");
+
+        // A verified ADMIN reaches research-engine with the original method and exact path.
+        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete(path)
+                .header("Authorization", "Bearer " + etfCancelJwt(secret, "ADMIN")))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk());
+        assertThat(seenMethod.get()).isEqualTo("DELETE");
+        assertThat(seenPath.get()).isEqualTo(path);
+        assertThat(seenRole.get()).isEqualTo("ADMIN");
+
+        // A browser GET of the same path stays a GET: the gateway never rewrites it into a DELETE, so the
+        // backend's 405 is surfaced unchanged (the symptom observed from the address bar).
+        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(path)
+                .header("Authorization", "Bearer " + etfCancelJwt(secret, "ADMIN")))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isMethodNotAllowed());
+        assertThat(seenMethod.get()).isEqualTo("GET");
+        assertThat(downstreamCalls.get()).isEqualTo(3);
+    }
+
+    @Test
     void mvcRegistersPreviewAndForwardsVerifiedCancellationIdentityAndStatusErrors() throws Exception {
         AtomicReference<String> role = new AtomicReference<>();
         startServer(exchange -> {
@@ -539,6 +589,12 @@ class PortfolioRouteControllerTest {
         request.setAttribute(GatewayAuthenticationFilter.ATTR_USER_ID, "00000000-0000-0000-0000-000000000001");
         request.setAttribute(GatewayAuthenticationFilter.ATTR_ISSUER, "test");
         request.setAttribute(GatewayAuthenticationFilter.ATTR_SUBJECT, "user-a");
+    }
+
+    private static String etfCancelJwt(String secret, String role) throws Exception {
+        return new com.aiinvestment.shared.web.auth.HmacJwtService(secret).issue(
+                new com.aiinvestment.shared.web.auth.JwtClaims("test", "user", "user@example.test", "User",
+                        List.of(role), java.time.Instant.now().plusSeconds(300)));
     }
 
     private static void writeResponse(HttpExchange exchange, int status, String contentType, byte[] body) throws IOException {

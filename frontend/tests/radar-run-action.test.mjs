@@ -89,7 +89,8 @@ test('ETF live counters require durable coverage; legacy cycles stay indetermina
   assert.match(etfRadarSource, /activeCycle\?\.status === "COMPLETED"\s*&&\s*data\?\.cycle_id === activeCycle\.cycleId/);
   for (const value of ['firstPassOfficial','firstPassCompleted','historyOnboarded']) assert.match(etfRadarSource,new RegExp('value: '+value));
   assert.match(etfRadarSource,/phaseProgress: value\.etf_phase_progress/);
-  assert.match(etfRadarSource,/percent=\{stagePercent\}/);
+  assert.match(etfRadarSource,/percent=\{overallPercent\}/);
+  assert.doesNotMatch(etfRadarSource,/percent=\{stagePercent\}/);
   assert.doesNotMatch(etfRadarSource,/percent=\{firstPassCompleted/);
   assert.match(progressSource,/progressLabel \?\?/);
 });

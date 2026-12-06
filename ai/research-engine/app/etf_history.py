@@ -147,35 +147,45 @@ def _insert_recovery_bars(store, bars):
     return inserted
 
 
+def build_default_etf_history_provider():
+    """One bounded Yahoo history provider (and one bounded session).
+
+    Build it once per instrument, not once per window: a new provider/session
+    re-fetches the Yahoo identity metadata (.info) for every window.
+    """
+    import yfinance as yf
+    # Shares the same fix as app.structured_market
+    # ._build_bounded_yahoo_session (see its docstring): yfinance's own
+    # per-request default timeout (30s, hardcoded in
+    # yfinance.data.YfData.get/.post) is otherwise unbounded from this
+    # module's perspective -- a single slow/rate-limited instrument's
+    # .closes()/.info call pair could silently run well past any
+    # caller-side expectation with no independent bound of its own.
+    # Capping it at the same structured_provider_timeout_seconds budget
+    # used elsewhere in this codebase for Yahoo acquisitions makes a
+    # stalled call fail fast with a genuine, truthful TECHNICAL_FAILURE
+    # instead of hanging the sequential ETF_ONBOARD pass indefinitely.
+    # This reuses the SAME factory (not a requests.Session subclass) so
+    # it keeps whichever backend yfinance actually prefers (curl_cffi
+    # with Chrome impersonation, when installed) instead of silently
+    # downgrading to a plain requests session and losing yfinance's own
+    # anti-bot-detection fingerprinting.
+    from app.settings import Settings
+    from app.structured_market import _build_bounded_yahoo_session
+    bounded_session = _build_bounded_yahoo_session(Settings().structured_provider_timeout_seconds)
+    provider = EtfHistoryProvider(lambda symbol: yf.Ticker(symbol, session=bounded_session))
+    return provider
+
+
 async def acquire_etf_history(repository, row, *, now, checkpoint, provider=None, start=None, end=None,
-                              recovery_mode=False, retrieval_clock=None):
+                              recovery_mode=False, retrieval_clock=None, acquisition_context=None):
     """One sequential bounded request per instrument; retry occurs in a new cycle.
 
     A ticker constructed from the verified NSE symbol is only a lookup candidate.
     It cannot pass persistence without returned identity/type/exchange validation.
     """
     if provider is None:
-        import yfinance as yf
-        # Shares the same fix as app.structured_market
-        # ._build_bounded_yahoo_session (see its docstring): yfinance's own
-        # per-request default timeout (30s, hardcoded in
-        # yfinance.data.YfData.get/.post) is otherwise unbounded from this
-        # module's perspective -- a single slow/rate-limited instrument's
-        # .closes()/.info call pair could silently run well past any
-        # caller-side expectation with no independent bound of its own.
-        # Capping it at the same structured_provider_timeout_seconds budget
-        # used elsewhere in this codebase for Yahoo acquisitions makes a
-        # stalled call fail fast with a genuine, truthful TECHNICAL_FAILURE
-        # instead of hanging the sequential ETF_ONBOARD pass indefinitely.
-        # This reuses the SAME factory (not a requests.Session subclass) so
-        # it keeps whichever backend yfinance actually prefers (curl_cffi
-        # with Chrome impersonation, when installed) instead of silently
-        # downgrading to a plain requests session and losing yfinance's own
-        # anti-bot-detection fingerprinting.
-        from app.settings import Settings
-        from app.structured_market import _build_bounded_yahoo_session
-        bounded_session = _build_bounded_yahoo_session(Settings().structured_provider_timeout_seconds)
-        provider = EtfHistoryProvider(lambda symbol: yf.Ticker(symbol, session=bounded_session))
+        provider = build_default_etf_history_provider()
     key = UUID(str(row['globalInstrumentId']))
     ticker = row['primarySymbol'] + '.NS'
     end_date = end.date() if end is not None else now.date() + timedelta(days=1)
@@ -208,8 +218,12 @@ async def acquire_etf_history(repository, row, *, now, checkpoint, provider=None
             schedules, exceptions = await repository._run_blocking_persistence(calendar)
             if not schedules:
                 raise HistoricalPriceProviderError('HISTORICAL_SESSION_CALENDAR_UNAVAILABLE')
+        # Only the real Yahoo provider understands a context; it lets windows of one
+        # instrument reuse the already-fetched identity instead of requesting it again.
+        extra = ({'acquisition_context': acquisition_context}
+                 if acquisition_context is not None and isinstance(provider, YahooHistoricalPriceProvider) else {})
         observations = await provider.closes({**row, 'structuredProviderTicker': ticker},
-            start=start, end=end)
+            start=start, end=end, **extra)
         if recovery_mode:
             # Diagnostics only: provider-dropped rows plus any returned row with an unusable close.
             provider_rejections = int(getattr(observations, 'rejected_close_count', 0))

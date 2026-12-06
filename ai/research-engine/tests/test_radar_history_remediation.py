@@ -112,10 +112,10 @@ async def test_etf_reuses_sessions_but_200_closes_do_not_satisfy_year_history(et
         requests = [(c.kwargs["start"].date(), c.kwargs["end"].date()) for c in provider.closes.await_args_list]
         assert provider.closes.await_count == reserve.await_count == len(requests) >= 1
         assert all((end - start).days <= ETF_HISTORY_WINDOW_DAYS for start, end in requests)
-        assert requests == sorted(requests)
-        assert requests[0][0] == (days[-1] if missing_tail else days[0])
+        assert requests == sorted(requests, reverse=True)  # recent-first: newest window is requested before older ones
+        assert requests[-1][0] == (days[-1] if missing_tail else days[0])  # recent-first sequence ends at the oldest requested gap
         last_missing = days[-1] if missing_tail else days[days.index(present[0])-1]
-        assert requests[-1][1] == last_missing+timedelta(days=1)
+        assert requests[0][1] == last_missing+timedelta(days=1)  # newest window is requested first
         assert not any(start <= day < end for start, end in requests for day in present)
 
 

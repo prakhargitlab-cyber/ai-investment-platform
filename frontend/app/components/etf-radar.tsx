@@ -933,6 +933,7 @@ type EtfPhaseProgress = {
   current_phase?: string | null;
   current_instrument_id?: string | null;
   phases?: Array<Record<string, unknown>>;
+  overall_percentage?: number | null;
 };
 
 const ETF_PHASES = [
@@ -1063,6 +1064,10 @@ export function EtfRadar({ roles = [] }: { roles?: string[] } = {}) {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
+  const [cancelConfirm, setCancelConfirm] = useState(false);
+  const [cancelPending, setCancelPending] = useState(false);
+  const [cancelMessage, setCancelMessage] = useState<string | null>(null);
+  const cancelInFlight = useRef(false);
   const [activeCycle, setActiveCycle] = useState<EtfActiveCycle | null>(null);
   useEffect(() => {
     let active = true;
@@ -1260,6 +1265,40 @@ export function EtfRadar({ roles = [] }: { roles?: string[] } = {}) {
   };
 
   const running = !!activeCycle && !isTerminalRadarStatus(activeCycle.status);
+  const cancelling = cancelPending || activeCycle?.status === "CANCEL_REQUESTED";
+  const cancelCycle = () => {
+    // The ref (not state) blocks a double click before React re-renders.
+    if (!roles.includes("ADMIN") || !activeCycle || !running || cancelInFlight.current || cancelling) return;
+    const id = activeCycle.cycleId;
+    cancelInFlight.current = true;
+    setCancelPending(true);
+    setCancelConfirm(false);
+    setCancelMessage(null);
+    request<{ status?: string }>(`/api/v1/etf-radar/cycles/${encodeURIComponent(id)}/cancel`, { method: "DELETE" })
+      .then((value) => {
+        // Only a request: the worker confirms CANCELLED. Polling continues until a terminal status.
+        setActiveCycle((previous) =>
+          previous && previous.cycleId === id && !isTerminalRadarStatus(previous.status)
+            ? { ...previous, status: typeof value?.status === "string" && value.status ? value.status : "CANCEL_REQUESTED" }
+            : previous,
+        );
+      })
+      .catch((failure: { status?: number }) => {
+        const code = failure?.status;
+        setCancelMessage(
+          code === 401 ? "Your session has expired. Sign in again; no cancellation was requested."
+          : code === 403 ? "Only administrators can cancel an ETF cycle. No cancellation was requested."
+          : code === 404 ? "This cycle was not found; it may already have finished. Its status keeps refreshing."
+          : code === 405 ? "The cancellation endpoint rejected the request method (405). No cancellation was requested."
+          : code === 409 ? "The cycle cannot be cancelled in its current state. Its status keeps refreshing."
+          : "Cancellation could not be confirmed (timeout or server error). The cycle may still be running; its status keeps refreshing.",
+        );
+      })
+      .finally(() => {
+        cancelInFlight.current = false;
+        setCancelPending(false);
+      });
+  };
 
   const terminalData =
     activeCycle?.status === "COMPLETED" &&
@@ -1297,6 +1336,13 @@ export function EtfRadar({ roles = [] }: { roles?: string[] } = {}) {
     stageTotal > 0 &&
     stageCompleted <= stageTotal
       ? currentStage.percentage
+      : null;
+  // A stage ratio (e.g. baseline 367/367) is never overall progress. Only a genuine
+  // authoritative overall percentage may fill the bar; otherwise it stays indeterminate.
+  const overallCandidate = authoritative?.overall_percentage ?? activeCycle?.phaseProgress?.overall_percentage;
+  const overallPercent =
+    typeof overallCandidate === "number" && Number.isFinite(overallCandidate) && overallCandidate >= 0 && overallCandidate <= 100
+      ? overallCandidate
       : null;
   const stageName =
     currentStage?.phase === "BASELINE"
@@ -1427,6 +1473,22 @@ export function EtfRadar({ roles = [] }: { roles?: string[] } = {}) {
               <p>Cycle outcome updated: <time dateTime={activeCycle.updatedAt}>{new Date(activeCycle.updatedAt).toLocaleString()}</time></p> : null}
             {activeCycle.status === "FAILED" && activeCycle.errorCode ?
               <p>Recorded failure code: <code>{activeCycle.errorCode}</code></p> : null}
+            {running && roles.includes("ADMIN") ? (
+              <div className="etf-cancel-control">
+                {cancelling ? (
+                  <p role="status">Cancelling… cancellation was requested for cycle <code>{activeCycle.cycleId}</code>; waiting for the worker to confirm. Persisted checkpoints and history are kept.</p>
+                ) : cancelConfirm ? (
+                  <div role="alertdialog" aria-label="Confirm ETF cycle cancellation">
+                    <p>Cancel ETF cycle <code>{activeCycle.cycleId}</code>? Completed work and stored history are kept; the last published research is preserved.</p>
+                    <button type="button" onClick={cancelCycle}>Confirm cancellation</button>{" "}
+                    <button type="button" onClick={() => setCancelConfirm(false)}>Keep running</button>
+                  </div>
+                ) : (
+                  <button type="button" onClick={() => { setCancelMessage(null); setCancelConfirm(true); }}>Cancel Radar</button>
+                )}
+                {cancelMessage ? <p role="alert">{cancelMessage}</p> : null}
+              </div>
+            ) : null}
             <RadarProgressPanel
               radarType="ETF"
               cycleId={activeCycle.cycleId}
@@ -1434,11 +1496,11 @@ export function EtfRadar({ roles = [] }: { roles?: string[] } = {}) {
               startedAt={activeCycle.startedAt}
               updatedAt={activeCycle.updatedAt}
               counters={counters}
-              percent={stagePercent}
+              percent={overallPercent}
               progressLabel={
-                stagePercent == null
-                  ? "Research phase progress"
-                  : stageName + " progress"
+                overallPercent == null
+                  ? "Overall cycle progress (unavailable)"
+                  : "Overall cycle progress"
               }
               errorCode={activeCycle.errorCode}
               pollError={activeCycle.pollError}

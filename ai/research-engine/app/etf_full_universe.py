@@ -2,6 +2,7 @@
 
 No scheduler or universe mutation. Five is a batch size, never a coverage limit.
 """
+import functools
 import asyncio
 import hashlib
 import json
@@ -192,7 +193,7 @@ class BudgetClient:
         self.cache = {}
         self.abort = None
 
-    async def reserve_request(self):
+    async def reserve_request(self, operation='UNSPECIFIED'):
         if self.abort:
             raise RuntimeError(self.abort)
         if self.selection['request_reservations'] >= self.selection['limits']['max_requests']:
@@ -201,6 +202,9 @@ class BudgetClient:
         if self.last is not None:
             await self.sleep(max(0, 1 - (self.monotonic() - self.last)))
         self.selection['request_reservations'] += 1
+        # Secret-free diagnostics: how the persisted ceiling was spent, by operation.
+        by_operation = self.selection.setdefault('request_reservations_by_operation', {})
+        by_operation[operation] = int(by_operation.get(operation, 0)) + 1
         await self.checkpoint.save_selection(self.selection)
         self.last = self.monotonic()
 
@@ -212,7 +216,7 @@ class BudgetClient:
         if key in self.cache:
             return self.cache[key]
         for attempt in range(3):
-            await self.reserve_request()  # Lease + cancellation barrier before I/O.
+            await self.reserve_request('NSE_HTTP')  # Lease + cancellation barrier before I/O.
             kwargs.update(timeout=15, follow_redirects=False)
             response = await self.client.get(url, **kwargs)
             if response.status_code in (403, 429):
@@ -332,6 +336,11 @@ async def _ensure_etf_history(repository, row, *, now, checkpoint, provider=None
         return {'status': 'SUFFICIENT_EXISTING_HISTORY', 'provider': None, 'observations': 0}
     written = 0
     windows = []
+    if provider is None:
+        # One provider and one acquisition context per instrument: every window reuses the verified identity.
+        from app.etf_history import build_default_etf_history_provider
+        provider = build_default_etf_history_provider()
+    acquisition_context = object()
     for gap_start, gap_end in ranges:  # bounded provider windows, oldest first, so a failure never hides a leading gap
         while gap_start < gap_end:
             window_end = min(gap_end, gap_start + timedelta(days=ETF_HISTORY_WINDOW_DAYS))
@@ -342,6 +351,7 @@ async def _ensure_etf_history(repository, row, *, now, checkpoint, provider=None
         if before_request is not None:
             await before_request()
         result = await acquire_etf_history(repository, row, now=now, checkpoint=checkpoint, provider=provider,
+            acquisition_context=acquisition_context,
             start=datetime.combine(start, day_time.min, timezone.utc),
             end=datetime.combine(end, day_time.min, timezone.utc))
         written += result['observations']
@@ -542,7 +552,7 @@ async def run_full_etf_cycle(repository, orchestrator, *, checkpoint, cycle_id, 
                 events=[(item['isin'], 'IN_PROGRESS')], current_instrument_id=str(item['canonical']['globalInstrumentId']))
             if history_acquirer is None:
                 history_result = await _ensure_etf_history(repository, item['canonical'], now=now(),
-                    checkpoint=checkpoint, before_request=transport.reserve_request)
+                    checkpoint=checkpoint, before_request=functools.partial(transport.reserve_request, 'YAHOO_HISTORY_WINDOW'))
             else:
                 history_result = await history_acquirer(repository, item['canonical'], now=now(), checkpoint=checkpoint)
             history_state = (CandidateState.COMPLETED if history_result['status'] in

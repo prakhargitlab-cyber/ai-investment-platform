@@ -97,6 +97,22 @@ class CycleOwnershipLost(RuntimeError):
     """This worker no longer owns the cycle lease; it must stop writing."""
 
 
+def mark_safe_failure(error: BaseException, error_code: str) -> BaseException:
+    """Tag an exception with a fixed internal terminal error_code.
+
+    The original exception type and message are untouched, so existing callers
+    still see the same exception. Only code in this package may call this with
+    a constant; the code is never derived from provider or exception text.
+    """
+    error.safe_error_code = error_code
+    return error
+
+
+def safe_failure_code(error: BaseException):
+    code = getattr(error, 'safe_error_code', None)
+    return code if isinstance(code, str) and code else None
+
+
 SQLITE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS global_opportunity_cycle_run (
     cycle_id TEXT PRIMARY KEY,

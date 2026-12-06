@@ -20,7 +20,7 @@ from datetime import datetime, timezone, timedelta
 from typing import Awaitable, Callable
 from uuid import uuid4
 
-from app.cycle_checkpoint import (DEFAULT_LEASE_SECONDS, CycleCheckpoint, CycleOwnershipLost, EXTERNAL_RESPONSE_PHASES, new_owner_id)
+from app.cycle_checkpoint import (DEFAULT_LEASE_SECONDS, CycleCheckpoint, CycleOwnershipLost, EXTERNAL_RESPONSE_PHASES, new_owner_id, safe_failure_code)
 from app.global_opportunity_cycle import UniverseUnavailableError
 
 logger = logging.getLogger(__name__)
@@ -717,9 +717,12 @@ class OpportunityCycleWorker:
                 value.get('cycle_id'), value.get('parameters', {}).get('correlation_id'),
                 type(exc).__name__,
             )
-            value = {**value, 'status': 'FAILED', 'error_code': 'OPPORTUNITY_CYCLE_FAILED'}
+            # A fixed internal cause (budget, access restriction, coverage) tagged by
+            # the cycle itself replaces the generic code; provider text is never used.
+            error_code = safe_failure_code(exc) or 'OPPORTUNITY_CYCLE_FAILED'
+            value = {**value, 'status': 'FAILED', 'error_code': error_code}
             if resumable:
-                await self._blocking(self._fail_run, cycle_id, 'OPPORTUNITY_CYCLE_FAILED')
+                await self._blocking(self._fail_run, cycle_id, error_code)
         finally:
             if heartbeat is not None:
                 heartbeat.cancel()

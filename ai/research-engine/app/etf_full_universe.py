@@ -11,7 +11,7 @@ from uuid import UUID
 
 import httpx
 
-from app.cycle_checkpoint import CandidateState, CycleOwnershipLost
+from app.cycle_checkpoint import CandidateState, CycleOwnershipLost, mark_safe_failure
 from app.etf_acquisition import NSE_ETF_LIST_HEADERS, NSE_ETF_LIST_URL, parse_nse_etf_list
 from app.etf_evidence import EtfAuthority, EtfProvenance
 from app.global_opportunity_cycle import UniverseUnavailableError
@@ -156,6 +156,27 @@ def peer_results(candidates, profiles):
             candidate['rank'] = rank
             shortlist.append(candidate)
     return shortlist
+
+
+# Fixed internal constants raised by this module. Only these exact values may
+# become a persisted terminal error_code; any other exception stays generic.
+SAFE_ETF_FAILURE_CODES = frozenset({
+    'ETF_REQUEST_BUDGET_EXHAUSTED', 'NSE_ACCESS_RESTRICTED', 'NSE_RESPONSE_TOO_LARGE',
+    'INCOMPLETE_OFFICIAL_COVERAGE', 'ETF_UNIVERSE_OR_ACQUISITION_UNAVAILABLE',
+    'OFFICIAL_UNIVERSE_EMPTY_OR_RESOURCE_LIMIT_EXCEEDED', 'ETF_SCOPE_MISMATCH',
+    'DURABLE_ETF_CHECKPOINT_REQUIRED', 'UNAPPROVED_ETF_PROVIDER_URL',
+})
+ETF_TIME_BUDGET_EXHAUSTED = 'ETF_CYCLE_TIME_BUDGET_EXHAUSTED'
+
+
+def classify_etf_cycle_failure(error, *, elapsed, max_seconds):
+    """Truthful, bounded terminal cause or None when the cause is not provably one of ours."""
+    if isinstance(error, asyncio.TimeoutError) and elapsed >= max_seconds:
+        return ETF_TIME_BUDGET_EXHAUSTED
+    if type(error) in (RuntimeError, ValueError) and len(error.args) == 1 \
+            and isinstance(error.args[0], str) and error.args[0] in SAFE_ETF_FAILURE_CODES:
+        return error.args[0]
+    return None
 
 
 class BudgetClient:
@@ -766,11 +787,14 @@ async def run_full_etf_cycle(repository, orchestrator, *, checkpoint, cycle_id, 
         return {'cycle_id': str(cycle_id), 'universe_count': len(outcomes), 'coverage': counts}
 
     # Explicit per-invocation bound; request reservations are cumulative across recovery.
+    started = time.monotonic()
     try:
         return await asyncio.wait_for(body(), timeout=limits['max_seconds'])
     except (CycleOwnershipLost, asyncio.CancelledError):
         raise
-    except Exception:
+    except Exception as failure:
+        cause = classify_etf_cycle_failure(failure, elapsed=time.monotonic() - started,
+                                           max_seconds=limits['max_seconds'])
         # Record only an operation this invocation actually started. A fence
         # loss or cancellation must never become permission to advance it.
         progress = selection.get('etf_phase_progress') or {}
@@ -782,4 +806,11 @@ async def run_full_etf_cycle(repository, orchestrator, *, checkpoint, cycle_id, 
                 await record_etf_phase(checkpoint, selection, active_phase, events=failed)
             except Exception:
                 pass  # Diagnostic failure cannot replace the original error.
+        if cause is not None:
+            selection['failure_reason'] = cause
+            try:
+                await checkpoint.save_selection(selection)
+            except Exception:
+                pass  # The terminal error_code below is still truthful.
+            mark_safe_failure(failure, cause)
         raise

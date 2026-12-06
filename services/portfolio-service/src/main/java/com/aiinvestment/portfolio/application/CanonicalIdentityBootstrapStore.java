@@ -18,6 +18,28 @@ public class CanonicalIdentityBootstrapStore {
     public void release(String owner) {
         jdbc.update("UPDATE portfolio.canonical_identity_bootstrap SET lease_until=? WHERE region='INDIA' AND lease_owner=?", Timestamp.from(Instant.EPOCH), owner);
     }
+    /** Renew between bounded phases; a stale worker must stop before further writes. */
+    public void requireOwnership(String owner, Instant now) {
+        if (jdbc.update("UPDATE portfolio.canonical_identity_bootstrap SET lease_until=? WHERE region='INDIA' AND lease_owner=? AND lease_until>?",
+                Timestamp.from(now.plusSeconds(300)),owner,Timestamp.from(now)) != 1)
+            throw new IllegalStateException("CANONICAL_BOOTSTRAP_OWNERSHIP_LOST");
+    }
+    /** Called inside the initializer's transaction; lock lasts through canonical writes and completion. */
+    public void lockOwnedLease(String owner, Instant now) {
+        Lease lease = jdbc.queryForObject("SELECT lease_owner,lease_until,universe_loaded_at FROM portfolio.canonical_identity_bootstrap WHERE region='INDIA' FOR UPDATE",
+                (rs,n) -> new Lease(rs.getString(1),rs.getTimestamp(2).toInstant(),
+                        rs.getTimestamp(3)==null?null:rs.getTimestamp(3).toInstant()));
+        if (lease == null || !owner.equals(lease.owner()) || !lease.until().isAfter(now))
+            throw new IllegalStateException("CANONICAL_BOOTSTRAP_OWNERSHIP_LOST");
+    }
+    public Lease lease() {
+        return jdbc.queryForObject("SELECT lease_owner,lease_until,universe_loaded_at FROM portfolio.canonical_identity_bootstrap WHERE region='INDIA'",
+                (rs,n) -> new Lease(rs.getString(1),rs.getTimestamp(2).toInstant(),
+                        rs.getTimestamp(3)==null?null:rs.getTimestamp(3).toInstant()));
+    }
+    public record Lease(String owner, Instant until, Instant universeLoadedAt) {
+        public boolean active(Instant now) { return until.isAfter(now); }
+    }
     public boolean universeDue(Instant now) { return due("universe_loaded_at", now); }
     public boolean referenceDue(Instant now) { return due("reference_loaded_at", now); }
     private boolean due(String column, Instant now) {

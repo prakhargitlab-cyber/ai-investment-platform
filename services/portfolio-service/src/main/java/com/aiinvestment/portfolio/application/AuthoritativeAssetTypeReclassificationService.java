@@ -53,12 +53,23 @@ public class AuthoritativeAssetTypeReclassificationService {
     private final InstrumentMasterRepository masters;
     private final NseOfficialSecurityMaster securityMaster;
     private final NseOfficialEtfSecurityList etfSecurityList;
+    private final InstrumentMasterService instruments;
 
     public AuthoritativeAssetTypeReclassificationService(InstrumentMasterRepository masters,
-            NseOfficialSecurityMaster securityMaster, NseOfficialEtfSecurityList etfSecurityList) {
+            NseOfficialSecurityMaster securityMaster, NseOfficialEtfSecurityList etfSecurityList,
+            InstrumentMasterService instruments) {
         this.masters = masters;
         this.securityMaster = securityMaster;
         this.etfSecurityList = etfSecurityList;
+        this.instruments = instruments;
+    }
+
+    /** Restricted explicit initialization path. Both complete official lists and IV conflicts must
+     * have been validated by NseEtfInitializationService. Does not invoke the legacy broad pass,
+     * reclassify IV securities, reconcile providers, or rewrite canonical identities/mappings. */
+    @Transactional
+    public InstrumentMasterService.EtfInitialization initializeVerifiedEtf(NseEtfListingValidation.Candidate candidate) {
+        return instruments.initializeVerifiedOfficialEtf(candidate.isin(),candidate.symbol(),candidate.securityName());
     }
 
     @Transactional

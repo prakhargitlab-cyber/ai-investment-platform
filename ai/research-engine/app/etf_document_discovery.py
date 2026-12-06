@@ -93,7 +93,7 @@ def register_official_document(instrument_id, document_url, *, registry: Officia
 
 def ingest_etf_facts_from_document(persistence, profile: EtfResearchProfile, document_text: str, *,
                                   document_url: str, registry: OfficialDocumentRegistry, clock=None,
-                                  include_tracking: bool = False) -> dict:
+                                  include_tracking: bool = False, fence=None) -> dict:
     """One approved local text, two metric attempts. Metadata comes from approval.
 
     Persisted listing evidence must independently match the section's ISIN.
@@ -113,7 +113,7 @@ def ingest_etf_facts_from_document(persistence, profile: EtfResearchProfile, doc
         document_type=source.document_type, normalized_text=document_text,
         content_hash=source.normalized_text_sha256, status="PROCESSED",
         reliability_level=source.reliability_level, source_mode="REAL")
-    service = EtfAcquisitionService(persistence, clock=clock, document_registry=registry)
+    service = EtfAcquisitionService(persistence, clock=clock, document_registry=registry, fence=fence)
     results = {}
     metrics = [("aum", EtfMetric.AUM), ("expense_ratio", EtfMetric.EXPENSE_RATIO)]
     if include_tracking:
@@ -132,7 +132,7 @@ def ingest_etf_facts_from_document(persistence, profile: EtfResearchProfile, doc
 
 def ingest_all_registered_documents(persistence, profile, document_contents: dict[str, str], *,
                                     registry: OfficialDocumentRegistry, clock=None,
-                                    include_tracking: bool = False) -> dict:
+                                    include_tracking: bool = False, fence=None) -> dict:
     """At most five approved texts; missing content or rejected facts are visible."""
     sources = registry.sources_for(profile.instrument_id)
     if not sources:
@@ -149,7 +149,7 @@ def ingest_all_registered_documents(persistence, profile, document_contents: dic
             continue
         result = ingest_etf_facts_from_document(persistence, profile, document_contents[source.document_url],
             document_url=source.document_url, registry=registry, clock=clock,
-            include_tracking=include_tracking)
+            include_tracking=include_tracking, fence=fence)
         results.append({"source": {"url": source.document_url, "name": source.source_name,
                                    "authority": source.authority}, "result": result})
     failed = any(metric["outcome"] == "TECHNICAL_FAILURE"

@@ -685,9 +685,6 @@ function Invoke-InterruptedPromotionRecovery {
     )
     $unknown = @($Names | Where-Object { $_ -notin $script:RollbackBaselineComponents })
     if ($unknown.Count -gt 0) { throw "Recovery requested for unknown component(s): $($unknown -join ', ')." }
-    if ('portfolio-service' -in $Names) {
-        throw "Recovery for 'portfolio-service' is out of scope for this one-time tool -- its durable-state observation requires a migration manifest this recovery path does not compute. Extend it deliberately, with its own tests, if that recovery is ever needed."
-    }
     if ('research-engine' -notin $Names) {
         throw "Recovery currently supports only 'research-engine' (its durable-state observation is the only one this tool computes); got: $($Names -join ', ')."
     }
@@ -890,6 +887,13 @@ function Invoke-InterruptedPromotionRecovery {
     $researchPod = @($pods.items | Where-Object { (Get-DeploymentOptionalProperty (Get-DeploymentOptionalProperty $_.metadata 'labels') 'app.kubernetes.io/component') -eq 'research-engine' })
     if ($researchPod.Count -ne 1) { throw "Cannot safely recover '$Tag': ambiguous research-engine pod for durable-state observation." }
     $observationGate = @{ ResearchPod = $researchPod[0].metadata.name; Migrations = $null }
+    if ('portfolio-service' -in $Names) {
+        # The durable-state observation must also prove the Flyway history: it has to
+        # equal the migration manifest built from THIS project root exactly (every
+        # script and checksum, nothing pending, nothing extra, nothing failed).
+        $observationGate.Migrations = Get-DeploymentMigrationManifest -ProjectRoot $ProjectRoot
+        $observationGate.MigrationPending = @()
+    }
     $freshObservation = Invoke-DeploymentObservation $observationGate
     if ($freshObservation.fingerprint -ne $lastObservation.fingerprint) {
         throw "Cannot safely recover '$Tag': current durable-state fingerprint ($($freshObservation.fingerprint)) does not match the last fingerprint recorded during the interrupted run's own quiet period ($($lastObservation.fingerprint))."

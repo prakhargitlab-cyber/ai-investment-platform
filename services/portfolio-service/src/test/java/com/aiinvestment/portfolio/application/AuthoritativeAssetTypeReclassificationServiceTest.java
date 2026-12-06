@@ -23,7 +23,7 @@ class AuthoritativeAssetTypeReclassificationServiceTest {
     private final NseOfficialSecurityMaster securityMaster = mock(NseOfficialSecurityMaster.class);
     private final NseOfficialEtfSecurityList etfSecurityList = mock(NseOfficialEtfSecurityList.class);
     private final AuthoritativeAssetTypeReclassificationService service =
-            new AuthoritativeAssetTypeReclassificationService(masters, securityMaster, etfSecurityList);
+            new AuthoritativeAssetTypeReclassificationService(masters, securityMaster, etfSecurityList, org.mockito.Mockito.mock(InstrumentMasterService.class));
 
     private static InstrumentMasterEntity nseInstrument(String isin, String symbol, AssetType type) {
         return new InstrumentMasterEntity(UUID.randomUUID(), isin, symbol + " Limited", type, "INR", "IN", "NSE",

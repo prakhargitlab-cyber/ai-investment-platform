@@ -92,4 +92,22 @@ class NseEtfUniverseApplyServiceTest {
             assertThat(first.get(5, TimeUnit.SECONDS)).isPresent();
         } finally { release.countDown(); executor.shutdownNow(); }
     }
+    @Test void initializeSharesExistingApplyAndSingleAdmissionGuard() throws Exception {
+        var initialization=mock(NseEtfInitializationService.class);
+        var service=new NseEtfUniverseApplyService(bootstrap,initialization);
+        var entered=new CountDownLatch(1); var release=new CountDownLatch(1);
+        when(initialization.initialize()).thenAnswer(call -> {
+            entered.countDown(); if (!release.await(5,TimeUnit.SECONDS)) throw new IllegalStateException("fixture timeout");
+            return new NseEtfInitializationService.Result("COMPLETED","ETF_INITIALIZATION_COMPLETED",1,0,0,1);
+        });
+        var executor=Executors.newSingleThreadExecutor();
+        try {
+            var pending=executor.submit(service::initialize);
+            assertThat(entered.await(5,TimeUnit.SECONDS)).isTrue();
+            assertThat(service.apply()).isEmpty(); assertThat(service.applySingle("INF204KB14I2")).isEmpty();
+            assertThat(service.initialize()).isEmpty(); verifyNoInteractions(bootstrap);
+            release.countDown(); assertThat(pending.get(5,TimeUnit.SECONDS)).isPresent();
+            assertThat(service.initialize()).isPresent();
+        } finally { release.countDown(); executor.shutdownNow(); }
+    }
 }

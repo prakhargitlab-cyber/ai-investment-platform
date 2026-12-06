@@ -19,6 +19,30 @@ class OfficialNseEtfSecurityListClientTest {
     private static final String HDFC = "HDFCNEXT50,HDFCNIFTYNEXT50ETF,HDFCAMC-HDFCNEXT50,11-Aug-22,1,INF179KC1HS2,418.18\n";
     private static final String GOLD = "GOLDBEES,Gold,NIPINDETFLGOLDBEES,19-Mar-07,1,INF204KB17I5,1\n";
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"BAD_ISIN","MISSING_SYMBOL","MISSING_NAME","BAD_CHECKSUM"})
+    void bulkParserRejectsWholeSyntheticFileInsteadOfDroppingMalformedRow(String variant) {
+        String malformed=switch(variant) {
+            case "BAD_ISIN" -> "BROKEN,Index,Fund,1-Jan-24,1,not-an-isin,1\n";
+            case "BAD_CHECKSUM" -> "BROKEN,Index,Fund,1-Jan-24,1,INF179KC1HS3,1\n";
+            case "MISSING_SYMBOL" -> ",Index,Fund,1-Jan-24,1,INF179KC1HS2,1\n";
+            default -> "BROKEN,Index,,1-Jan-24,1,INF179KC1HS2,1\n";
+        };
+        assertThatThrownBy(() -> OfficialNseEtfSecurityListClient.parseAll(HEADER+HDFC+malformed))
+                .isInstanceOf(IllegalArgumentException.class).hasMessage("NSE_ETF_LIST_INVALID_IDENTITY");
+    }
+    @Test void bulkParserPreservesWellFormedDuplicateForWholeSourceValidation() throws Exception {
+        var rows=OfficialNseEtfSecurityListClient.parseAll(HEADER+HDFC+HDFC);
+        assertThat(rows).hasSize(2);
+        assertThat(NseEtfListingValidation.validate(rows).duplicates()).hasSize(2);
+    }
+    @Test void bulkParserRejectsDuplicateHeadersAndInconsistentRecordWidths() {
+        assertThatThrownBy(() -> OfficialNseEtfSecurityListClient.parseAll("Symbol,Symbol,SecurityName,ISINNumber\nONE,TWO,Fund,INF204KB14I2\n"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> OfficialNseEtfSecurityListClient.parseAll("Symbol,SecurityName,ISINNumber\nNIFTYBEES,Fund,INF204KB14I2,EXTRA\n"))
+                .isInstanceOf(IllegalArgumentException.class).hasMessage("NSE_ETF_LIST_INVALID_RECORD");
+    }
+
     @Test
     void resolvesPublishedShapedHdfcAndGoldRowsByExactIsin() throws Exception {
         assertThat(OfficialNseEtfSecurityListClient.parse(" inf179kc1hs2 ", HEADER + HDFC + GOLD).symbol()).isEqualTo("HDFCNEXT50");

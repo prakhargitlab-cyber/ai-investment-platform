@@ -50,8 +50,8 @@ class CanonicalIdentityBootstrapTest {
     // run in @AfterEach so they execute even if a test's own assertions fail, dependent rows before the
     // instrument_master rows to respect FK ordering. Neither @Test method below is modified.
     private static final List<String> CANONICAL_IDENTITY_BOOTSTRAP_FIXTURE_ISINS = List.of(
-            "INE111A01010", "INE222A01010", "INE333A01010", "INE444A01010", "INE555A01010",
-            "INE711A01010", "INE722A01010", "INE733A01010", "INE744A01010", "INE755A01010", "INE766A01010");
+            "INE111A01017", "INE222A01012", "INE333A01017", "INE444A01012", "INE555A01015",
+            "INE711A01014", "INE722A01011", "INE733A01018", "INE744A01015", "INE755A01011", "INE766A01018");
 
     // CanonicalIdentityBootstrapStore.enqueue() (invoked by bootstrap.tick() in both @Test methods
     // below) performs an unconditional "INSERT INTO canonical_identity_mapping_jobs ... SELECT ...
@@ -152,9 +152,9 @@ class CanonicalIdentityBootstrapTest {
         // positions -- not that the shared table starts, or ends, empty.
         long positionCountBeforeTest = positions.count();
         when(etfSecurityList.lookupByIsin(anyString())).thenReturn(NseOfficialEtfSecurityList.Lookup.noIsinMatch());
-        var rows = List.of(new NseOfficialSecurityMaster.Listing("ALPHA", "INE111A01010", "Alpha Components Limited", "EQ"),
-                new NseOfficialSecurityMaster.Listing("BETA", "INE222A01010", "Beta Engineering Limited", "EQ"),
-                new NseOfficialSecurityMaster.Listing("GAMMA", "INE333A01010", "Gamma Services Limited", "EQ"));
+        var rows = List.of(new NseOfficialSecurityMaster.Listing("ALPHA", "INE111A01017", "Alpha Components Limited", "EQ"),
+                new NseOfficialSecurityMaster.Listing("BETA", "INE222A01012", "Beta Engineering Limited", "EQ"),
+                new NseOfficialSecurityMaster.Listing("GAMMA", "INE333A01017", "Gamma Services Limited", "EQ"));
         when(official.listedEquities()).thenReturn(rows);
         when(structured.resolveGlobalIdentity(any())).thenAnswer(call -> {
             UUID id = call.getArgument(0);
@@ -173,7 +173,7 @@ class CanonicalIdentityBootstrapTest {
                 .filter(master -> !instrumentMasterFingerprintsBeforeTest.containsKey(master.getInstrumentId())).toList();
         assertThat(newMasters).hasSize(3);
         assertThat(newMasters.stream().map(InstrumentMasterEntity::getIsin).collect(java.util.stream.Collectors.toSet()))
-                .isEqualTo(Set.of("INE111A01010", "INE222A01010", "INE333A01010"));
+                .isEqualTo(Set.of("INE111A01017", "INE222A01012", "INE333A01017"));
         Set<UUID> newMasterIds = newMasters.stream().map(InstrumentMasterEntity::getInstrumentId)
                 .collect(java.util.stream.Collectors.toSet());
 
@@ -284,7 +284,7 @@ class CanonicalIdentityBootstrapTest {
         mappings.findAll().stream().filter(m -> newMasterIds.contains(m.getInstrumentId()))
                 .forEach(m -> assertThat(m.getVerifiedAt()).isEqualTo(verified.get(m.getMappingId())));
 
-        var failed = instruments.canonicalizeOfficialNse("INE444A01010","DELTA","Delta Manufacturing Limited");
+        var failed = instruments.canonicalizeOfficialNse("INE444A01012","DELTA","Delta Manufacturing Limited");
         doThrow(new IllegalStateException("PROVIDER_TEMPORARILY_UNAVAILABLE")).when(structured).resolveGlobalIdentity(failed.getInstrumentId());
         var unavailable = reconciliation.reconcile(failed.getInstrumentId());
         assertThat(unavailable.status()).isEqualTo("UNAVAILABLE");
@@ -296,7 +296,7 @@ class CanonicalIdentityBootstrapTest {
         assertThat(instruments.mappings(failed.getInstrumentId())).filteredOn(m -> m.getProvider().equals("YAHOO_FINANCE"))
                 .allMatch(m -> m.getStatus().equals("INVALID"));
         verifyNoInteractions(structured);
-        assertThatThrownBy(() -> instruments.canonicalizeOfficialNse("INE555A01010","DELTA","Different Company"))
+        assertThatThrownBy(() -> instruments.canonicalizeOfficialNse("INE555A01015","DELTA","Different Company"))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("NSE_IDENTITY_MISMATCH");
     }
 
@@ -311,12 +311,12 @@ class CanonicalIdentityBootstrapTest {
         jdbc.update("UPDATE portfolio.canonical_identity_bootstrap SET universe_loaded_at=NULL, lease_until=? WHERE region='INDIA'",
                 java.sql.Timestamp.from(Instant.EPOCH));
         var rows = List.of(
-                new NseOfficialSecurityMaster.Listing("ALPHA2", "INE711A01010", "Alpha Components Two Limited", "EQ"),
-                new NseOfficialSecurityMaster.Listing("BSURV2", "INE722A01010", "Beta Surveillance Two Limited", "BE"),
-                new NseOfficialSecurityMaster.Listing("BZTRD2", "INE733A01010", "Bravo Trade To Trade Two Limited", "BZ"),
-                new NseOfficialSecurityMaster.Listing("SMESM2", "INE744A01010", "Small Manufacturing SME Two Limited", "SM"),
-                new NseOfficialSecurityMaster.Listing("SMEST2", "INE755A01010", "Small Trading SME Two Limited", "ST"),
-                new NseOfficialSecurityMaster.Listing("EMBASY2", "INE766A01010", "Embassy Office Parks Two REIT", "IV"));
+                new NseOfficialSecurityMaster.Listing("ALPHA2", "INE711A01014", "Alpha Components Two Limited", "EQ"),
+                new NseOfficialSecurityMaster.Listing("BSURV2", "INE722A01011", "Beta Surveillance Two Limited", "BE"),
+                new NseOfficialSecurityMaster.Listing("BZTRD2", "INE733A01018", "Bravo Trade To Trade Two Limited", "BZ"),
+                new NseOfficialSecurityMaster.Listing("SMESM2", "INE744A01015", "Small Manufacturing SME Two Limited", "SM"),
+                new NseOfficialSecurityMaster.Listing("SMEST2", "INE755A01011", "Small Trading SME Two Limited", "ST"),
+                new NseOfficialSecurityMaster.Listing("EMBASY2", "INE766A01018", "Embassy Office Parks Two REIT", "IV"));
         when(official.listedEquities()).thenReturn(rows);
         when(etfSecurityList.lookupByIsin(anyString())).thenReturn(NseOfficialEtfSecurityList.Lookup.noIsinMatch());
         when(structured.resolveGlobalIdentity(any())).thenReturn(null);

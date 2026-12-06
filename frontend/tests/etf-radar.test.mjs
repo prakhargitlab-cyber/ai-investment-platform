@@ -11,6 +11,7 @@ import {
   cycle,
   textOf,
   button,
+  readinessReport,
 } from "./etf-test-helpers.mjs";
 const { EtfRadarCard, EtfRadarContent } = loadEtfModule();
 const settle = async (fn) => {
@@ -156,6 +157,7 @@ test("GET envelope failure has a recoverable retry and cannot start acquisition"
     "components/etf-radar",
     async (url, init) => {
       calls.push({ url, init });
+      if (url === "/api/v1/research/radars/readiness") return readinessReport();
       return ++attempt === 1 ? { candidates: null } : cycle();
     },
   );
@@ -171,7 +173,7 @@ test("GET envelope failure has a recoverable retry and cannot start acquisition"
   assert.match(textOf(tree), /ETF research/);
   assert.ok(
     calls.every(
-      (c) => c.url === "/api/v1/etf-radar/current" && !c.init?.method,
+      (c) => ["/api/v1/etf-radar/current", "/api/v1/research/radars/readiness"].includes(c.url) && !c.init?.method,
     ),
   );
   await settle(() => tree.unmount());
@@ -190,7 +192,7 @@ test("404 is an empty publication state and ordinary users have no acquisition f
   assert.equal(button(tree, "Run full NSE ETF Radar"), undefined);
   assert.equal(tree.root.findAllByType("textarea").length, 0);
   assert.doesNotMatch(textOf(tree), /Check preflight|Run Bounded/);
-  assert.equal(calls.length, 1);
+  assert.equal(calls.length, 2);
   await settle(() => tree.unmount());
 });
 test("administrator retains explicit full action, no bounded controls and published data survives action failure", async () => {
@@ -199,6 +201,7 @@ test("administrator retains explicit full action, no bounded controls and publis
     "components/etf-radar",
     async (url, init) => {
       calls.push({ url, init });
+      if (url === "/api/v1/research/radars/readiness") return readinessReport();
       if (init?.method === "POST") throw new Error("synthetic failure");
       return cycle();
     },
@@ -211,8 +214,9 @@ test("administrator retains explicit full action, no bounded controls and publis
   await settle(() => button(tree, "Run full NSE ETF Radar").props.onClick());
   assert.match(textOf(tree), /last published research is preserved/);
   assert.match(textOf(tree), /ETF research/);
-  assert.equal(calls.at(-1).url, "/api/v1/etf-radar/full-universe-cycles");
-  assert.equal(calls.at(-1).init.method, "POST");
+  const submission = calls.find(c => c.init?.method === "POST");
+  assert.equal(submission.url, "/api/v1/etf-radar/full-universe-cycles");
+  assert.equal(submission.init.method, "POST");
   assert.ok(
     !calls.some((c) => /preflight|controlled-cycles|\/evidence/.test(c.url)),
   );

@@ -1,5 +1,5 @@
 ﻿param(
-    [ValidateSet("up", "deploy", "down", "clean", "status", "url", "components", "backup", "backups", "backup-verify", "restore", "reconcile-rollback-baseline", "approve-rollback-baseline", "recover-interrupted-promotion", "validate-research-migration")]
+    [ValidateSet("up", "deploy", "down", "clean", "status", "url", "components", "backup", "backups", "backup-verify", "restore", "reconcile-rollback-baseline", "approve-rollback-baseline", "record-fresh-image-provenance", "recover-interrupted-promotion", "validate-research-migration", "radar-readiness", "radar-initialize")]
     [string]$Command = "up",
 
     # For `deploy`, choose individual components. Example:
@@ -29,6 +29,8 @@
 
     # First-ADMIN bootstrap (Feature: automatic first-ADMIN initialization).
     [string]$FirstAdminEmail,
+    # Optional in-memory ADMIN token. Never pass a literal bearer token on a command line.
+    [securestring]$RadarAdminToken,
 
     # On-demand PostgreSQL backup/restore (Feature: manual backup/restore).
     [string]$Backup,
@@ -43,6 +45,12 @@
     [switch]$AuthorizeRollbackBaselineReconciliation,
     [string]$RollbackBaselineCandidatePath,
     [switch]$AuthorizeRollbackBaselineApproval,
+
+    # `record-fresh-image-provenance`: verify (and, only with BOTH switches,
+    # publish) the images a fresh `up` imported into k3d, then record
+    # re-verifiable provenance. Never touches the approved rollback baseline.
+    [switch]$PublishFreshImages,
+    [switch]$AuthorizeFreshImagePublication,
 
     # One-time interrupted-promotion recovery (never deploys/builds/patches;
     # see Invoke-InterruptedPromotionRecovery in rollback-baseline.ps1).
@@ -138,16 +146,19 @@ $ApplicationUrlFile = Join-Path $RuntimeDir "application-url.txt"
 $ImageTagFile = Join-Path $RuntimeDir "last-image-tag.txt"
 $LegacyPortForwardPidFile = Join-Path $RuntimeDir "frontend-port-forward.pid"
 $OpportunityBootstrapMarkerFile = Join-Path $RuntimeDir "initial-opportunity-cycle-triggered.txt"
+$script:RadarAdminAccessToken = $null
 
 # On-demand PostgreSQL backup/restore (Feature: manual backup/restore).
 # Modular scripts under scripts/database/; never auto-invoked.
 Import-Module (Join-Path $ProjectRoot "scripts\database\PostgresBackupCommon.psm1") -Force
 Import-Module (Join-Path $ProjectRoot "scripts\database\RadarBootstrapEligibility.psm1") -Force
+Import-Module (Join-Path $ProjectRoot "scripts\database\RadarDeploymentReadiness.psm1") -Force
 . (Join-Path $ProjectRoot "scripts\database\backup.ps1")
 . (Join-Path $ProjectRoot "scripts\database\list-backups.ps1")
 . (Join-Path $ProjectRoot "scripts\database\verify-backup.ps1")
 . (Join-Path $ProjectRoot "scripts\database\restore.ps1")
 . (Join-Path $ProjectRoot "scripts\database\rollback-baseline.ps1")
+. (Join-Path $ProjectRoot "scripts\database\fresh-install-provenance.ps1")
 . (Join-Path $ProjectRoot "scripts\database\validate-research-migration.ps1")
 
 $DatabaseConfig = @{
@@ -1435,6 +1446,9 @@ function Invoke-FirstAdminBootstrapIfNeeded {
                     }
                     Write-Host "============================================================" -ForegroundColor Yellow
                     Write-Host ""
+                    # The just-created account can authorize LOCAL reference-data initialization.
+                    # Its password and bearer token remain in memory; no token is printed or stored.
+                    $script:RadarAdminAccessToken = Get-LocalRadarAdminSession -BaseUrl $IngressApplicationUrl -Email $email -Password $adminBootstrapPassword
                 }
                 elseif ($logs -match "first_admin_bootstrap_outcome=ADMIN_ALREADY_PRESENT") {
                     Write-Host "An ADMIN account already exists; first-ADMIN bootstrap made no changes." -ForegroundColor DarkGray
@@ -1565,16 +1579,16 @@ function Start-Platform {
     Apply-LocalRuntimeNormalization
     Wait-ForDeployments -AllEnabled
     Assert-ImmutableDeploymentImages -Names $selected
-    Invoke-FirstAdminBootstrapIfNeeded
-    Invoke-InitialOpportunityCycleAfterCleanDeploy
-
     $url = Resolve-ApplicationUrl
+    Invoke-FirstAdminBootstrapIfNeeded
+    # Canonical reference initialization only. Never submit a research cycle at startup.
+    Invoke-RadarDeploymentReadiness -Initialize
     Save-SuccessfulFullImageTag
     Remove-OldApplicationImages -Names $selected
 
     Write-Host ""
     Write-Host "============================================================" -ForegroundColor Green
-    Write-Host " AI Investment Platform is ready" -ForegroundColor Green
+    Write-Host " AI Investment Platform and manual Radars are ready" -ForegroundColor Green
     Write-Host "============================================================" -ForegroundColor Green
     Write-Host "Application URL : $url" -ForegroundColor Green
     Write-Host "Namespace       : $Namespace"
@@ -1593,6 +1607,41 @@ function Start-Platform {
     if (-not $NoBrowser) {
         try { Start-Process $url | Out-Null }
         catch { Write-Warning "Unable to open the browser automatically. Open $url manually." }
+    }
+}
+
+function Invoke-RadarDeploymentReadiness {
+    param([switch]$Initialize)
+    Write-Step "Verifying canonical universes and manual Radar readiness"
+    $token = $null
+    $password = $null
+    try {
+        if ($RadarAdminToken) { $token = Convert-SecureStringToPlainText $RadarAdminToken }
+        elseif ($script:RadarAdminAccessToken) { $token = $script:RadarAdminAccessToken }
+        else {
+            $email = if ($FirstAdminEmail) { $FirstAdminEmail } else { Read-Host 'ADMIN email for LOCAL Radar readiness' }
+            $password = Convert-SecureStringToPlainText (Read-Host 'ADMIN password' -AsSecureString)
+            $token = Get-LocalRadarAdminSession -BaseUrl $IngressApplicationUrl -Email $email -Password $password
+            $password = $null
+        }
+        $result = Invoke-LocalRadarPrerequisites -BaseUrl $IngressApplicationUrl -AccessToken $token -Initialize:$Initialize -Verbose
+        foreach ($name in @('Equity', 'Etf')) {
+            $radar = $result.$name
+            Write-Host "$name Radar: $($radar.status); canonical instruments: $($radar.canonical_count)"
+            foreach ($diagnostic in @($radar.codes)) {
+                # Only the fixed machine code is printed, not arbitrary server/exception text.
+                if ($diagnostic.code -cmatch '^[A-Z][A-Z0-9_]{0,79}$') { Write-Host "  $($diagnostic.code)" -ForegroundColor Yellow }
+            }
+        }
+        if (-not $result.Ready) {
+            throw 'Infrastructure is running, but Radar business readiness is incomplete. Inspect the codes above and the Radar readiness panel. Retry .\platform.ps1 radar-initialize after resolving sources/identities; radar-readiness performs checks only. No research was submitted.'
+        }
+        Write-Host 'Canonical universes and dependencies verified. Both Radars accept manual requests; automatic research remains disabled.' -ForegroundColor Green
+    }
+    finally {
+        $password = $null
+        $token = $null
+        $script:RadarAdminAccessToken = $null
     }
 }
 
@@ -1865,18 +1914,52 @@ function New-VerifiedDeploymentPatch {
     return @{ metadata=@{resourceVersion=$Deployment.metadata.resourceVersion}; spec=@{template=@{spec=$spec}} }
 }
 
+function Get-DeploymentMigrationManifest {
+    # Flyway's SQL checksum is CRC32 over UTF-8 lines, excluding BOM/newlines.
+    param([Parameter(Mandatory = $true)][string]$ProjectRoot)
+    $directory = Join-Path $ProjectRoot 'services/portfolio-service/src/main/resources/db/migration'
+    if (-not (Test-Path -LiteralPath $directory -PathType Container)) { throw 'Missing migration directory' }
+    $code = "import pathlib,zlib,json,sys; print(json.dumps({p.name:((zlib.crc32(''.join(p.read_text(encoding='utf-8-sig').splitlines()).encode())+2**31)%2**32)-2**31 for p in pathlib.Path(sys.argv[1]).glob('V*__*.sql')}))"
+    $manifest = (Invoke-DeploymentCommand python @('-c',$code,$directory) | Out-String) | ConvertFrom-Json
+    $properties = @($manifest.PSObject.Properties)
+    if ($properties.Count -eq 0) { throw 'Missing migration manifest' }
+    foreach ($property in $properties) {
+        if ($property.Name -cnotmatch '^V\d+__.+\.sql$' -or $property.Value -isnot [int] -and $property.Value -isnot [long]) { throw "Invalid migration manifest entry: $($property.Name)" }
+    }
+    return $manifest
+}
+
 # Definitions only. Loaded by platform.ps1; every external boundary is mockable.
 function Invoke-DeploymentObservation {
     param($Gate)
     $source=Get-Content -Raw (Join-Path $ProjectRoot 'scripts\database\deployment_observation.py')
     $expected=if($Gate.Migrations){$Gate.Migrations | ConvertTo-Json -Compress}else{'null'}
+    # null = exact match (the default); 'DISCOVER' = baseline observation; a list = the
+    # exact set of manifest scripts that must still be unapplied.
+    # Read straight from the gate: a function return would unroll an array.
+    $pendingState=$null
+    if ($Gate -is [Collections.IDictionary] -and $Gate.Contains('MigrationPending')) { $pendingState=$Gate['MigrationPending'] }
+    $pendingArgument=''
+    if ($null -ne $pendingState) {
+        if (-not $Gate.Migrations) { throw 'Migration transition declared without a migration manifest' }
+        if ($pendingState -is [string]) {
+            if ($pendingState -cne 'DISCOVER') { throw 'Invalid migration transition state' }
+            $pendingJson='"DISCOVER"'
+        } else {
+            $pendingNames=@($pendingState | Where-Object { $null -ne $_ })
+            foreach ($pendingName in $pendingNames) { if ($pendingName -isnot [string] -or $pendingName -cnotmatch '^V\d+__[A-Za-z0-9_.-]+\.sql$') { throw 'Invalid pending migration name' } }
+            $pendingJson=if ($pendingNames.Count -eq 0) { '[]' } else { '[' + (($pendingNames | ForEach-Object { '"' + $_ + '"' }) -join ',') + ']' }
+        }
+        $pendingArgument=", json.loads('$pendingJson')"
+    }
     if ($Gate.Recovery) {
         # Values were strictly validated (UUID/market allow-list); no quoting is possible.
         $recovery=[ordered]@{cycle_id=[string]$Gate.Recovery.cycle_id;market=[string]$Gate.Recovery.market} | ConvertTo-Json -Compress
         if ($recovery -notmatch '^\{"cycle_id":"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}","market":"NSE"\}$') { throw 'Invalid interrupted-cycle recovery request' }
-        $source += "`nraise SystemExit(main(json.loads('$expected'), json.loads('$recovery')))`n"
+        $source += "`nraise SystemExit(main(json.loads('$expected'), json.loads('$recovery')$pendingArgument))`n"
     } else {
-        $source += "`nraise SystemExit(main(json.loads('$expected')))`n"
+        if ($pendingArgument) { $source += "`nraise SystemExit(main(json.loads('$expected'), None$pendingArgument))`n" }
+        else { $source += "`nraise SystemExit(main(json.loads('$expected')))`n" }
     }
     $encoded=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($source))
     $result=Invoke-DeploymentKubectl @('exec',"pod/$($Gate.ResearchPod)",'-c','research-engine','--','python','-c',"import base64;exec(base64.b64decode('$encoded'))")
@@ -2009,28 +2092,98 @@ function Get-DeploymentInventory {
 # REJECT rule exist on the node hosting this exact research pod, AND its
 # packet counter increases during the probe. This is corroborating evidence,
 # not per-connection attribution; require a frozen caller set. No generic exit-code-1 bypass.
-function Get-VerifiedResearchRejectCounter {
+function Get-DeploymentResearchEnforcementState {
+    # ONE atomic 'iptables-save -c' snapshot carries the rule text AND the packet
+    # counters, so a counter is always bound to the exact chain/rule instance it
+    # was read from. kube-router embeds a per-sync version in its chain names
+    # (hash of namespace + name + version), so a reconciliation replaces the
+    # chains and restarts their counters; a counter is therefore only comparable
+    # with another counter from the same Fingerprint.
     param($Gate)
     if (-not $Gate -or $Gate.PodIP -notmatch '^10\.42\.\d+\.\d+$') { throw 'Invalid isolated research pod address' }
     $pod = Invoke-DeploymentKubectl @('get','pod',$Gate.ResearchPod,'-o','json') | ConvertFrom-Json
     if ($pod.metadata.uid -ne $Gate.ResearchUID -or $pod.status.podIP -ne $Gate.PodIP) { throw 'Research pod identity drift' }
     $node = [string]$pod.spec.nodeName
     if ($node -notmatch '^k3d-ai-investment-dev-(agent-[0-9]+|server-0)$') { throw 'Unexpected research node' }
-    $saved = Invoke-DeploymentNativeCommand docker @('exec',$node,'iptables-save','-t','filter')
+    $saved = Invoke-DeploymentNativeCommand docker @('exec',$node,'iptables-save','-c','-t','filter')
     if ($saved.ExitCode -ne 0) { throw 'Cannot verify node firewall' }
+    $rules = @()
+    $declared = @()
+    foreach ($line in ([string]$saved.StdOut -split "`r?`n")) {
+        if ($line -cmatch '^:(\S+) ') { $declared += $Matches[1]; continue }
+        if ($line -cmatch '^(?:\[(\d+):\d+\]\s+)?-A (\S+) (.*?)\s*$') {
+            $packets = $null
+            if ($null -ne $Matches[1] -and $Matches[1] -ne '') { $packets = [long]$Matches[1] }
+            $rules += ,@{ Chain = $Matches[2]; Text = $Matches[3]; Packets = $packets }
+        }
+    }
     $ip = [regex]::Escape($Gate.PodIP)
-    $podJumps = @($saved.StdOut -split "`n" | Where-Object { $_ -match "^-A KUBE-ROUTER-FORWARD -d $ip/32 .* -j (KUBE-POD-FW-[A-Z0-9]+)" })
-    if ($podJumps.Count -lt 1) { throw 'Research firewall routing chain absent' }
-    $null = $podJumps[0] -match '-j (KUBE-POD-FW-[A-Z0-9]+)'
-    $chain = $Matches[1]
-    $jump = @($saved.StdOut -split "`n" | Where-Object { $_ -match "^-A $chain -d $ip/32 .*research-bootstrap-isolation.* -j KUBE-NWPLCY-[A-Z0-9]+" })
-    if ($jump.Count -ne 1) { throw 'Isolation policy firewall jump missing' }
-    if (-not ($saved.StdOut -split "`n" | Where-Object { $_ -match "^-A $chain .* -j REJECT --reject-with icmp-port-unreachable" })) { throw 'Expected kube-router reject rule absent' }
-    $counterResult = Invoke-DeploymentNativeCommand docker @('exec',$node,'iptables','-t','filter','-L',$chain,'-n','-v','-x')
-    if ($counterResult.ExitCode -ne 0) { throw 'Cannot inspect firewall packet counter' }
-    $reject = @($counterResult.StdOut -split "`n" | Where-Object { $_ -match '^\s*(\d+)\s+\d+\s+REJECT\s+' })
-    if ($reject.Count -ne 1 -or $reject[0] -notmatch '^\s*(\d+)\s+\d+\s+REJECT\s+') { throw 'Ambiguous reject counter' }
-    return [long]$Matches[1]
+    $jumps = @($rules | Where-Object { $_.Chain -ceq 'KUBE-ROUTER-FORWARD' -and $_.Text -cmatch "^-d $ip/32 .*-j KUBE-POD-FW-[A-Z0-9]+$" })
+    $podChains = @($jumps | ForEach-Object { [regex]::Match($_.Text,'-j (KUBE-POD-FW-[A-Z0-9]+)$').Groups[1].Value } | Sort-Object -Unique)
+    if ($podChains.Count -lt 1) { throw 'Research firewall routing chain absent' }
+    if ($podChains.Count -gt 1) { throw 'Research firewall routing chain ambiguous' }
+    $podChain = [string]$podChains[0]
+    $podRules = @($rules | Where-Object { $_.Chain -ceq $podChain })
+    $policyJumps = @($podRules | Where-Object { $_.Text -cmatch "^-d $ip/32 .*research-bootstrap-isolation.* -j KUBE-NWPLCY-[A-Z0-9]+$" })
+    if ($policyJumps.Count -ne 1) { throw 'Isolation policy firewall jump missing' }
+    $policyChain = [string][regex]::Match($policyJumps[0].Text,'-j (KUBE-NWPLCY-[A-Z0-9]+)$').Groups[1].Value
+    if ($declared -cnotcontains $podChain -or $declared -cnotcontains $policyChain) { throw 'Research firewall chain declaration missing' }
+    $rejects = @($podRules | Where-Object { $_.Text -cmatch '(^| )-j REJECT( |$)' })
+    if (@($rejects | Where-Object { $_.Text -cmatch '--reject-with icmp-port-unreachable' }).Count -lt 1) { throw 'Expected kube-router reject rule absent' }
+    if ($rejects.Count -ne 1) { throw 'Ambiguous reject counter' }
+    if ($null -eq $rejects[0].Packets) { throw 'Firewall snapshot lacks packet counters' }
+    $policyRules = @($rules | Where-Object { $_.Chain -ceq $policyChain })
+    $material = (@("node=$node","podchain=$podChain","policychain=$policyChain") +
+        @($podRules | ForEach-Object { 'P:' + $_.Text }) +
+        @($policyRules | ForEach-Object { 'N:' + $_.Text })) -join "`n"
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $fingerprint = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($material))) -replace '-','').ToLowerInvariant() } finally { $sha.Dispose() }
+    return @{ Node = $node; PodChain = $podChain; PolicyChain = $policyChain; Fingerprint = $fingerprint; Packets = [long]$rejects[0].Packets }
+}
+
+function Compare-DeploymentRejectEnforcement {
+    # Pure decision: counters are comparable only inside one rule instance.
+    param($Before,$After)
+    if ($Before.Node -cne $After.Node -or $Before.PodChain -cne $After.PodChain -or
+        $Before.PolicyChain -cne $After.PolicyChain -or $Before.Fingerprint -cne $After.Fingerprint) { return 'IdentityChanged' }
+    if ($After.Packets -lt $Before.Packets) { return 'CounterDecreased' }
+    if ($After.Packets -eq $Before.Packets) { return 'CounterUnchanged' }
+    return 'CounterIncreased'
+}
+
+function Get-DeploymentIsolationPolicyIdentity {
+    # Re-verifies the NetworkPolicy configuration and returns its identity. The
+    # UID is pinned on the gate at first sight; a different UID later in the same
+    # run means the reviewed policy was replaced and nothing it produced counts.
+    param($Gate)
+    $policies = Invoke-DeploymentKubectl @('get','networkpolicies','-o','json') | ConvertFrom-Json
+    $items = @($policies.items)
+    if ($items.Count -ne 1 -or $items[0].metadata.name -ne 'research-bootstrap-isolation') { throw 'Unexpected additive network policies' }
+    $spec = $items[0].spec
+    $ingress = Get-DeploymentOptionalProperty $spec 'ingress'
+    if (@($ingress | Where-Object { $null -ne $_ }).Count -ne 0 -or @($spec.policyTypes).Count -ne 1 -or $spec.policyTypes[0] -ne 'Ingress' -or
+        ($spec.podSelector | ConvertTo-Json -Compress -Depth 8) -ne ($Gate.Selector | ConvertTo-Json -Compress -Depth 8)) { throw 'Isolation policy drift' }
+    $uid = [string](Get-DeploymentOptionalProperty $items[0].metadata 'uid')
+    $resourceVersion = [string](Get-DeploymentOptionalProperty $items[0].metadata 'resourceVersion')
+    if (-not $uid -or -not $resourceVersion) { throw 'Isolation policy identity unavailable' }
+    if ($Gate -is [Collections.IDictionary]) {
+        if ($Gate.Contains('PolicyUid')) {
+            if ($Gate['PolicyUid'] -cne $uid) { throw 'Isolation policy identity changed (policy replaced)' }
+        } else { $Gate['PolicyUid'] = $uid }
+    }
+    return @{ Uid = $uid; ResourceVersion = $resourceVersion }
+}
+
+function Wait-DeploymentIsolationProofRetry {
+    # Short bounded pause so kube-router can finish reconciling before a retry.
+    Start-Sleep -Seconds 3
+}
+
+function Get-VerifiedResearchRejectCounter {
+    # Informational/compatibility only: a bare number is never proof. The
+    # denial proof in Invoke-IsolationProbe uses Get-DeploymentResearchEnforcementState.
+    param($Gate)
+    return [long](Get-DeploymentResearchEnforcementState $Gate).Packets
 }
 
 function Invoke-IsolationProbe {
@@ -2051,14 +2204,32 @@ function Invoke-IsolationProbe {
         }
         $caller=Invoke-DeploymentKubectl @('get','pod',$Pod,'-o','json') | ConvertFrom-Json
         if ($caller.status.phase -ne 'Running' -or -not $caller.status.podIP) { throw 'Denied probe caller unavailable' }
-        $before=Get-VerifiedResearchRejectCounter $gate
-        $result=Invoke-DeploymentNativeCommand kubectl (@('--context','k3d-ai-investment-dev','-n','ai-investment','exec',"pod/$Pod",'--','bash','-c',"echo '$encoded' | base64 -d | bash"))
-        $after=Get-VerifiedResearchRejectCounter $gate
-        $refused=($result.StdErr -match 'Connection refused' -and $result.StdErr -match 'command terminated with exit code 1|/dev/tcp/')
-        if ($result.ExitCode -ne 1 -or -not $refused -or $after -le $before) {
-            throw "Research ingress isolation REJECT proof failed: caller=$Pod target=${HostName}:$Port exit=$($result.ExitCode) refused=$refused counter=$before->$after"
+        # A REJECT counter is evidence only inside ONE firewall rule instance. Each
+        # attempt reads (policy identity, rule snapshot) before and after the probe
+        # and is judged on its own; evidence from different attempts or from
+        # different rule instances is never combined. If kube-router replaced the
+        # chains mid-probe the attempt is discarded and re-run, a bounded number
+        # of times, from a fully re-verified starting point; otherwise fail closed.
+        $maxAttempts=3
+        for($attempt=1; $attempt -le $maxAttempts; $attempt++) {
+            $policyBefore=Get-DeploymentIsolationPolicyIdentity $gate
+            $before=Get-DeploymentResearchEnforcementState $gate
+            $result=Invoke-DeploymentNativeCommand kubectl (@('--context','k3d-ai-investment-dev','-n','ai-investment','exec',"pod/$Pod",'--','bash','-c',"echo '$encoded' | base64 -d | bash"))
+            $after=Get-DeploymentResearchEnforcementState $gate
+            $policyAfter=Get-DeploymentIsolationPolicyIdentity $gate
+            if ($policyBefore.Uid -cne $policyAfter.Uid -or $policyBefore.ResourceVersion -cne $policyAfter.ResourceVersion) {
+                throw "Research isolation policy changed during REJECT proof: caller=$Pod target=${HostName}:$Port"
+            }
+            $refused=($result.StdErr -match 'Connection refused' -and $result.StdErr -match 'command terminated with exit code 1|/dev/tcp/')
+            $verdict=Compare-DeploymentRejectEnforcement $before $after
+            if ($result.ExitCode -eq 1 -and $refused -and $verdict -ceq 'CounterIncreased') { return }
+            if ($result.ExitCode -eq 1 -and $refused -and $verdict -ceq 'IdentityChanged' -and $attempt -lt $maxAttempts) {
+                Wait-DeploymentIsolationProofRetry
+                continue
+            }
+            throw "Research ingress isolation REJECT proof failed: caller=$Pod target=${HostName}:$Port exit=$($result.ExitCode) refused=$refused counter=$($before.Packets)->$($after.Packets) verdict=$verdict podchain=$($before.PodChain)->$($after.PodChain) policychain=$($before.PolicyChain)->$($after.PolicyChain) attempt=$attempt/$maxAttempts"
         }
-        return
+        throw 'REJECT proof attempts exhausted'
     }
     $out=(Invoke-DeploymentKubectl @('exec',"pod/$Pod",'--','bash','-c',"echo '$encoded' | base64 -d | bash") | Out-String).Trim()
     if ($out -notmatch '^HTTP/1\.[01] 200\b' -or $out -match 'ISOLATED') { throw 'Probe control or baseline unavailable' }
@@ -2137,9 +2308,12 @@ function Initialize-DeploymentSafety {
     }
     if ($Names -contains 'portfolio-service') {
         # Flyway's SQL checksum is CRC32 over UTF-8 lines, excluding BOM/newlines.
-        $code="import pathlib,zlib,json; print(json.dumps({p.name:((zlib.crc32(''.join(p.read_text(encoding='utf-8-sig').splitlines()).encode())+2**31)%2**32)-2**31 for p in pathlib.Path('services/portfolio-service/src/main/resources/db/migration').glob('V*__*.sql')}))"
-        $gate.Migrations=(Invoke-DeploymentCommand python @('-c',$code) | Out-String) | ConvertFrom-Json
-        if (-not $gate.Migrations -or @($gate.Migrations.PSObject.Properties).Count -eq 0) { throw 'Missing migration manifest' }
+        # Anchored to the project root, never to the process working directory: the
+        # manifest must describe the same sources the images are built from.
+        $gate.Migrations=Get-DeploymentMigrationManifest -ProjectRoot $ProjectRoot
+        # The ONLY baseline observation may record which manifest entries are not
+        # applied yet; every later observation must then match that list exactly.
+        $gate.MigrationPending='DISCOVER'
     }
     if ($Names -contains 'frontend') {
         $code='const fs=require("fs"),p=require("path"),v=new Set();function scan(d){for(const f of fs.readdirSync(d,{withFileTypes:true})){const n=p.join(d,f.name);if(f.isDirectory())scan(n);else if(n.endsWith(".js")){for(const m of fs.readFileSync(n,"utf8").matchAll(/apiBaseUrl:"([^"]*)",authDevLoginEnabled:(![01]|true|false)/g))v.add(JSON.stringify({apiBaseUrl:m[1],authDevLoginEnabled:["!0","true"].includes(m[2])?"true":"false"}));}}}scan("/app/.next");if(v.size!==1)process.exit(2);console.log([...v][0]);'
@@ -2150,6 +2324,12 @@ function Initialize-DeploymentSafety {
     Set-DeploymentPhase 'INITIAL_POSTGRES_OBSERVATION'
     if ($Recovery) { $gate.Recovery=$Recovery }
     $gate.Baseline=Invoke-DeploymentObservation $gate
+    if ($gate.Migrations) {
+        $hasPending=if ($gate.Baseline -is [Collections.IDictionary]) { $gate.Baseline.Contains('migration_pending') } else { $null -ne $gate.Baseline.PSObject.Properties['migration_pending'] }
+        if (-not $hasPending) { throw 'Baseline observation did not record the migration transition' }
+        $recordedPending=if ($gate.Baseline -is [Collections.IDictionary]) { $gate.Baseline['migration_pending'] } else { $gate.Baseline.PSObject.Properties['migration_pending'].Value }
+        $gate.MigrationPending=@($recordedPending | Where-Object { $null -ne $_ })
+    }
     if ($Recovery) { Assert-RecoveryWorkerExited $gate }
     $gate.Workloads=Invoke-DeploymentKubectl @('get','deployments,statefulsets','-o','json') | ConvertFrom-Json
     return $gate
@@ -2235,6 +2415,8 @@ function Complete-DeploymentSafety {
     Assert-DeploymentWorkloads $Gate $Names
     # DB state must also remain unchanged through rollout. Repoint only to new research pod.
     $Gate.ResearchPod=($pods.items | Where-Object {(Get-DeploymentOptionalProperty (Get-DeploymentOptionalProperty $_.metadata 'labels') 'app.kubernetes.io/component') -eq 'research-engine'}).metadata.name
+    # After the rollout every manifest migration must be applied: exact match, no pending transition.
+    if ($Gate.Migrations) { $Gate.MigrationPending=@() }
     $sample=Invoke-DeploymentObservation $Gate
     if ($sample.fingerprint -ne $Gate.Baseline.fingerprint) { throw 'Durable state changed during rollout' }
     if ($Gate.Recovery) { Assert-RecoveryNotResumed $Gate }
@@ -2734,6 +2916,25 @@ function Assert-ResumeAudit {
     Write-Host 'Verified failed-run audit, workload snapshots, rollback images, isolation policy, durable-state continuity, no active scheduled/internal work, and original deployment identity.'
 }
 
+function New-DeploymentPatchPath {
+    # Returns a path that does not exist yet; fails closed on any collision.
+    # Resume: <component>-<tag>.resume-<UTC>-<random>.patch.json, never the
+    # original <component>-<tag>.patch.json of the interrupted attempt.
+    param([string]$RuntimeDirectory,[string]$Name,[string]$Tag,[switch]$Resume,[string]$UniqueSuffix)
+    if ($Name -cnotmatch '^(api-gateway|research-engine|portfolio-service|frontend)$') { throw 'Invalid patch component' }
+    if ($Tag -cnotmatch '^review-\d{8}-\d{6}-[0-9a-f]{32}$') { throw 'Invalid patch review tag' }
+    if ($Resume) {
+        if (-not $UniqueSuffix) { $UniqueSuffix = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfffZ') + '-' + [guid]::NewGuid().ToString('N') }
+        if ($UniqueSuffix -cnotmatch '^[0-9A-Za-z-]{8,80}$') { throw 'Invalid patch suffix' }
+        $leaf = "$Name-$Tag.resume-$UniqueSuffix.patch.json"
+    } else {
+        $leaf = "$Name-$Tag.patch.json"
+    }
+    $path = Join-Path $RuntimeDirectory $leaf
+    if (Test-Path -LiteralPath $path) { throw "Patch artifact already exists; refusing to overwrite: $leaf" }
+    return $path
+}
+
 function Deploy-VerifiedRadarComponentsCore {
     param([string[]]$Names)
     if (-not $Names -or @($Names | Where-Object { $_ -notin @('api-gateway','research-engine','portfolio-service','frontend') }).Count) { throw 'Invalid safe deployment selection' }
@@ -2769,18 +2970,24 @@ function Deploy-VerifiedRadarComponentsCore {
         #      -- never trusted from its recorded digest string alone.
         # A running image matching EITHER source is trusted; matching
         # neither fails closed before any mutation, naming both sources.
-        $rollbackImage = Get-VerifiedRegistryImage $name $rollback[$name]
+        # A baseline manifest that the registry reports as HTTP 404 is
+        # "unavailable" (not an executable rollback target), never silently
+        # verified. Malformed digests, any other HTTP status and any failure
+        # verifying an existing manifest graph still throw here.
+        $rollbackState = Resolve-RollbackBaselineRegistryImage -Name $name -Label $name -Digest $rollback[$name]
+        $rollbackImage = $rollbackState.Image
         $promotionEvidence = Get-LatestVerifiedPromotionEvidence -RuntimeDir $RuntimeDir -Name $name
         $initName = $null
         $initRollbackImage = $null
+        $initRollbackState = $null
         $initPromotionImage = $null
         if ($name -eq 'research-engine') {
             # The running migration-wait image has its own approval. Never
             # infer approval from the main image, even when the digests agree.
             $initName = 'wait-for-research-migrations'
             $initDigest = if ($approvedBaseline.InitContainers) { $approvedBaseline.InitContainers[$initName] } else { $null }
-            Assert-ValidRollbackDigest -Name "init container '$initName'" -Digest $initDigest
-            $initRollbackImage = Get-VerifiedRegistryImage $name $initDigest
+            $initRollbackState = Resolve-RollbackBaselineRegistryImage -Name $name -Label "init container '$initName'" -Digest $initDigest
+            $initRollbackImage = $initRollbackState.Image
             if ($promotionEvidence -and $promotionEvidence.InitImage -and $promotionEvidence.InitImage.ContainerName -eq $initName) {
                 $initPromotionImage = $promotionEvidence.InitImage.Image
             }
@@ -2804,7 +3011,17 @@ function Deploy-VerifiedRadarComponentsCore {
             $isInit = $container.name -ne $name
             $trustedRollback = if ($isInit) { $initRollbackImage } else { $rollbackImage }
             $trustedPromotion = if ($isInit) { $initPromotionImage } elseif ($promotionEvidence) { $promotionEvidence.Image } else { $null }
-            if ($current -eq $trustedRollback) {
+            $baselineState = if ($isInit) { $initRollbackState } else { $rollbackState }
+            if (-not $baselineState.Available) {
+                # The approved baseline image is gone from the registry (HTTP 404).
+                # Only a re-verified fresh-install provenance record for the
+                # EXACT running image (or promotion evidence chained to one)
+                # may establish the running image. Throws before any mutation.
+                $promotionTag = if ($promotionEvidence) { $promotionEvidence.Tag } else { $null }
+                $trust = Resolve-UnavailableBaselineTrust -RuntimeDir $RuntimeDir -Name $name -ContainerName $container.name -VerifiedImage $current -Deployment $deployment -PromotionImage $trustedPromotion -PromotionTag $promotionTag -MainVerifiedImage $containerImages[$name] -BaselineDigest $baselineState.Digest
+                $containerImages[$container.name] = $current
+                Write-Warning "Approved rollback baseline v$($approvedBaseline.BaselineVersion) image $($baselineState.Digest) for $name/$($container.name) is NOT in the registry ($($baselineState.Reason)); it is NOT an executable rollback target and is left unchanged. The running image $current is established by $($trust.Basis) ($($trust.Detail)). The only rollback target for this deployment is that verified running image (see the rollback file). Baseline approval remains a separate, explicitly-authorized action."
+            } elseif ($current -eq $trustedRollback) {
                 $containerImages[$container.name] = $current
             } elseif ($trustedPromotion -and $current -eq $trustedPromotion) {
                 $containerImages[$container.name] = $current
@@ -2837,7 +3054,10 @@ function Deploy-VerifiedRadarComponentsCore {
         Save-DeploymentBaseline -Tag $tag -Deployments $deployments -Gate $gate
     }
     $java = @($Names | Where-Object { $_ -in @('api-gateway','portfolio-service') })
-    if ($java.Count) {
+    # Artifact-only resume reuses the already published OCI images: no Maven
+    # packaging, Docker build, tag or push. Image identity is re-verified from the
+    # registry (Get-VerifiedRegistryImage) instead.
+    if ($java.Count -and -not $ResumeAuditTag) {
         Set-DeploymentPhase 'JAVA_PACKAGE'
         Assert-BuildPrerequisites
         Invoke-DeploymentCommand 'mvn' @('-f',(Join-Path $ProjectRoot 'services/pom.xml'),'-pl',($java -join ','),'-am','package','-DskipTests') | Out-Host
@@ -2884,7 +3104,10 @@ function Deploy-VerifiedRadarComponentsCore {
         $fresh=Invoke-DeploymentKubectl @('get','deployment',$name,'-o','json') | ConvertFrom-Json
         if ($fresh.metadata.resourceVersion -ne $deployments[$name].metadata.resourceVersion) { throw 'Deployment drift during observation' }
         $patch = New-VerifiedDeploymentPatch $fresh $name $images[$name]
-        $path = Join-Path $RuntimeDir "$name-$tag.patch.json"
+        # A resumed run never writes to the interrupted attempt's
+        # "<component>-<tag>.patch.json": its patch goes to a new unique path,
+        # and that exact path is what the rollout applies.
+        $path = New-DeploymentPatchPath -RuntimeDirectory $RuntimeDir -Name $name -Tag $tag -Resume:([bool]$ResumeAuditTag)
         $patch | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $path -Encoding ASCII
         $patchPaths[$name] = $path
     }
@@ -3128,6 +3351,8 @@ switch ($Command) {
     "down"          { Stop-Platform }
     "clean"         { Clean-Platform }
     "status"        { Show-Status }
+    "radar-readiness" { Invoke-RadarDeploymentReadiness }
+    "radar-initialize" { Invoke-RadarDeploymentReadiness -Initialize }
     "url"           { Show-ApplicationUrl | Out-Null }
     "backup"        {
         Invoke-PlatformBackup -ProjectRoot $ProjectRoot -Namespace $Namespace -ClusterName $ClusterName -DatabaseConfig $DatabaseConfig | Out-Null
@@ -3156,6 +3381,9 @@ switch ($Command) {
     }
     "approve-rollback-baseline" {
         Invoke-PlatformApproveRollbackBaseline -ProjectRoot $ProjectRoot -RollbackBaselineCandidatePath $RollbackBaselineCandidatePath -AuthorizeRollbackBaselineApproval:$AuthorizeRollbackBaselineApproval
+    }
+    "record-fresh-image-provenance" {
+        Invoke-PlatformRecordFreshImageProvenance -RuntimeDir $RuntimeDir -Component $Component -PublishFreshImages:$PublishFreshImages -AuthorizeFreshImagePublication:$AuthorizeFreshImagePublication
     }
     "recover-interrupted-promotion" {
         Invoke-PlatformRecoverInterruptedPromotion -ProjectRoot $ProjectRoot -RuntimeDir $RuntimeDir -RecoveryTag $RecoveryTag -RecoveryComponent $RecoveryComponent -AuthorizeRecovery:$AuthorizeRecovery

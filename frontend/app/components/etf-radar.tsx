@@ -26,6 +26,7 @@ import {
 import { Card, EmptyState, Skeleton } from "./ui";
 import { EtfOpportunityTable } from "./etf-opportunity-table";
 import { EtfPriceHistory } from "./etf-price-history";
+import { RadarBusinessReadinessPanel, useRadarBusinessReadiness } from "./radar-business-readiness";
 export type {
   EtfCandidate,
   EtfCycleResult,
@@ -1055,6 +1056,7 @@ type EtfActiveCycle = {
 const ETF_ACTIVE_CYCLE_STORAGE_KEY = "aip.etfRadar.activeCycleId";
 
 export function EtfRadar({ roles = [] }: { roles?: string[] } = {}) {
+  const businessReadiness = useRadarBusinessReadiness("ETF");
   const [data, setData] = useState<EtfCycleResult | null>(null);
   const [status, setStatus] = useState<EtfRadarStatus>("loading");
   const [loadRevision, setLoadRevision] = useState(0);
@@ -1127,6 +1129,7 @@ export function EtfRadar({ roles = [] }: { roles?: string[] } = {}) {
   useEffect(() => {
     if (!cycleId) return;
     let active = true;
+    const observedActive = activeCycle?.cycleId === cycleId && !isTerminalRadarStatus(activeCycle.status);
     const poll = () => {
       request<{
         status: string;
@@ -1157,6 +1160,7 @@ export function EtfRadar({ roles = [] }: { roles?: string[] } = {}) {
               : previous,
           );
           if (isTerminalRadarStatus(value.status)) {
+            if (observedActive) businessReadiness.retry();
             try {
               window.sessionStorage.removeItem(ETF_ACTIVE_CYCLE_STORAGE_KEY);
             } catch {
@@ -1206,7 +1210,7 @@ export function EtfRadar({ roles = [] }: { roles?: string[] } = {}) {
   }, [cycleId]);
 
   const runCycle = () => {
-    if (!roles.includes("ADMIN") || running || starting) return;
+    if (!roles.includes("ADMIN") || running || starting || !businessReadiness.canSubmit) return;
     setActionError(null);
     setStarting(true);
     request<{ cycle_id: string; status: string; updated_at?: string }>(
@@ -1246,11 +1250,12 @@ export function EtfRadar({ roles = [] }: { roles?: string[] } = {}) {
           /* ignore */
         }
       })
-      .catch(() =>
+      .catch(() => {
         setActionError(
           "Could not start the ETF cycle. The last published research is preserved.",
-        ),
-      )
+        );
+        businessReadiness.retry();
+      })
       .finally(() => setStarting(false));
   };
 
@@ -1396,7 +1401,7 @@ export function EtfRadar({ roles = [] }: { roles?: string[] } = {}) {
             <button
               type="button"
               className="button button-primary radar-run-action"
-              disabled={running || starting}
+              disabled={running || starting || !businessReadiness.canSubmit}
               onClick={runCycle}
             >
               {running
@@ -1411,9 +1416,17 @@ export function EtfRadar({ roles = [] }: { roles?: string[] } = {}) {
             </span>
           )}
         </div>
+        <RadarBusinessReadinessPanel kind="ETF" roles={roles} state={businessReadiness} initializationBlocked={running || starting} />
         {actionError ? <p role="alert">{actionError}</p> : null}
         {activeCycle ? (
-          <>
+          <section aria-label={running ? "Active ETF research cycle" : "Recorded ETF research cycle"}>
+            <h3>{running ? "Active ETF research cycle" : "Recorded ETF research cycle"}</h3>
+            {!running ? <p>This recorded cycle outcome describes that execution. The current canonical initialization
+              and run readiness check is shown above; evidence readiness is recorded with published research below.</p> : null}
+            {!running && activeCycle.updatedAt && Number.isFinite(Date.parse(activeCycle.updatedAt)) ?
+              <p>Cycle outcome updated: <time dateTime={activeCycle.updatedAt}>{new Date(activeCycle.updatedAt).toLocaleString()}</time></p> : null}
+            {activeCycle.status === "FAILED" && activeCycle.errorCode ?
+              <p>Recorded failure code: <code>{activeCycle.errorCode}</code></p> : null}
             <RadarProgressPanel
               radarType="ETF"
               cycleId={activeCycle.cycleId}
@@ -1459,7 +1472,7 @@ export function EtfRadar({ roles = [] }: { roles?: string[] } = {}) {
                 those final stages have no trustworthy instrument counters.
               </p>
             ) : null}
-          </>
+          </section>
         ) : null}
       </Card>
       {status === "error" ? (

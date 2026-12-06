@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { request } from "../lib/portfolio-api";
 import { investorLabel } from "../lib/investor-labels";
 import { RadarProgressPanel, isTerminalRadarStatus, type RadarProgressCounter } from "./radar-progress";
+import { RadarBusinessReadinessPanel, useRadarBusinessReadiness } from "./radar-business-readiness";
 
 export { investorLabel } from "../lib/investor-labels";
 
@@ -579,13 +580,14 @@ const EQUITY_ADMISSION_EXPLANATIONS: Record<string, string> = {
   RECOMMENDATION_PERSISTENCE_REQUIRED: "This environment cannot persist cycle results, so the Equity Radar cannot run here.",
 };
 
-function equityAdmissionExplanation(failure: { status?: number; message?: string }): string {
+function equityAdmissionExplanation(failure: { status?: number; message?: unknown }): string {
   if (failure.status === 401) return "Sign in again to run the Equity Radar.";
   if (failure.status === 403) return "Administrator access is required to run the Equity Radar.";
-  const known = failure.message ? EQUITY_ADMISSION_EXPLANATIONS[failure.message] : undefined;
+  const message = typeof failure.message === "string" ? failure.message : null;
+  const known = message ? EQUITY_ADMISSION_EXPLANATIONS[message] : undefined;
   if (known) return known;
   if (failure.status === 503) return "The Equity Radar is temporarily unavailable (server-side failure). Try again shortly.";
-  if (failure.status === 409) return failure.message ?? "The Equity Radar run conflicts with current state.";
+  if (failure.status === 409) return message ?? "The Equity Radar run conflicts with current readiness. Review the refreshed diagnostics.";
   return "The Equity Radar run could not be started.";
 }
 
@@ -813,6 +815,7 @@ function EquityAnalysisPanels({ progress, data }: { progress: EquityAuthoritativ
 }
 
 export function OpportunityRadar({ heldIds, watchlistedIds, roles = [] }: { heldIds: string[]; watchlistedIds: string[]; roles?: string[] }) {
+  const businessReadiness = useRadarBusinessReadiness("EQUITY");
   const [data, setData] = useState<Radar | null>(null);
   const [error, setError] = useState(false);
   const [runError, setRunError] = useState<string | null>(null);
@@ -866,6 +869,7 @@ export function OpportunityRadar({ heldIds, watchlistedIds, roles = [] }: { held
   useEffect(() => {
     if (discoveryLoading || !cycleId) return;
     let active = true;
+    const observedActive = activeCycle?.cycleId === cycleId && !isTerminalRadarStatus(activeCycle.status);
     let pollTimer: ReturnType<typeof setTimeout> | null = null;
     const poll = async () => {
       const id = cycleId;
@@ -883,6 +887,7 @@ export function OpportunityRadar({ heldIds, watchlistedIds, roles = [] }: { held
         setProgressCycle(update);
         if (isTerminalRadarStatus(value.status)) {
           terminal = true;
+          if (observedActive) businessReadiness.retry();
           setActiveCycle(previous => previous?.cycleId === id ? null : previous);
           try {
             if (window.sessionStorage.getItem(EQUITY_ACTIVE_CYCLE_STORAGE_KEY) === id)
@@ -917,6 +922,7 @@ export function OpportunityRadar({ heldIds, watchlistedIds, roles = [] }: { held
   }, [cycleId, discoveryLoading]);
 
   const runCycle = () => {
+    if (!businessReadiness.canSubmit || running || discoveryLoading) return;
     // Explicitly requests the FULL analysis scope: every eligible instrument
     // is deep-analysed, with no artificial 25-stock shortlist cap. Submitted
     // explicitly (not left to the server default) so this request's scope is
@@ -934,11 +940,14 @@ export function OpportunityRadar({ heldIds, watchlistedIds, roles = [] }: { held
         setProgressCycle(cycle);
         try { window.sessionStorage.setItem(EQUITY_ACTIVE_CYCLE_STORAGE_KEY, value.cycle_id); } catch { /* ignore */ }
       })
-      .catch((failure: { status?: number; message?: string }) => setRunError(equityAdmissionExplanation(failure)));
+      .catch((failure: { status?: number; message?: unknown }) => {
+        setRunError(equityAdmissionExplanation(failure));
+        businessReadiness.retry();
+      });
   };
 
   const runBoundedTest = async () => {
-    if (!roles.includes("ADMIN") || running || discoveryLoading || discoveryError || boundedRequestPending.current) return;
+    if (!roles.includes("ADMIN") || running || discoveryLoading || discoveryError || boundedRequestPending.current || !businessReadiness.canSubmit) return;
     boundedRequestPending.current = true;
     setBoundedSubmitting(true);
     setRunError(null);
@@ -954,6 +963,7 @@ export function OpportunityRadar({ heldIds, watchlistedIds, roles = [] }: { held
       try { window.sessionStorage.setItem(EQUITY_ACTIVE_CYCLE_STORAGE_KEY, value.cycle_id); } catch { /* ignore */ }
     } catch (failure) {
       setRunError(equityAdmissionExplanation(failure as { status?: number; message?: string }));
+      businessReadiness.retry();
     } finally {
       boundedRequestPending.current = false;
       setBoundedSubmitting(false);
@@ -983,12 +993,12 @@ export function OpportunityRadar({ heldIds, watchlistedIds, roles = [] }: { held
 
   return <section className="opportunity-radar" aria-label="Global opportunity radar">
     <h2>Global opportunity radar</h2>
-    <button type="button" className="button button-primary radar-run-action" disabled={running || discoveryLoading} onClick={runCycle}>
+    <button type="button" className="button button-primary radar-run-action" disabled={running || discoveryLoading || !businessReadiness.canSubmit} onClick={runCycle}>
       {running ? "Running…" : "Run Equity Radar"}
     </button>
     {roles.includes("ADMIN") ? <>
       <button type="button" className="button button-secondary" aria-describedby="bounded-equity-scope"
-        disabled={running || discoveryLoading || discoveryError || boundedSubmitting} onClick={() => void runBoundedTest()}>
+        disabled={running || discoveryLoading || discoveryError || boundedSubmitting || !businessReadiness.canSubmit} onClick={() => void runBoundedTest()}>
         {boundedSubmitting ? "Submitting bounded test…" : "Run Bounded Test"}
       </button>
       <p id="bounded-equity-scope" className="broker-note">
@@ -996,6 +1006,7 @@ export function OpportunityRadar({ heldIds, watchlistedIds, roles = [] }: { held
         Completed results update the shared Equity Radar.
       </p>
     </> : null}
+    <RadarBusinessReadinessPanel kind="EQUITY" roles={roles} state={businessReadiness} />
     {running && roles.includes("ADMIN") ? <button type="button" disabled={cancelling || activeCycle?.status === "CANCEL_REQUESTED"}
       onClick={() => void cancelCycle()}>{cancelling ? "Requesting cancellation…" : "Cancel Equity Radar"}</button> : null}
     {runError ? <p role="alert">{runError}</p> : null}

@@ -18,6 +18,28 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class OfficialNseSecurityMasterClientTest {
     private static final String FIXTURE_PATH = "/fixtures/nse/EQUITY_L.csv";
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"BAD_ISIN","MISSING_SYMBOL","MISSING_NAME","MISSING_SERIES","BAD_CHECKSUM"})
+    void bulkParserRejectsPartialSyntheticFilesAndMalformedDuplicates(String variant) {
+        String header="SYMBOL,NAME OF COMPANY,SERIES,ISIN NUMBER\n";
+        String good="RELIANCE,Reliance,EQ,INE002A01018\n";
+        String malformed=switch(variant) {
+            case "BAD_ISIN" -> "BROKEN,Broken,EQ,bad\n";
+            case "BAD_CHECKSUM" -> "BROKEN,Broken,EQ,INE002A01019\n";
+            case "MISSING_SYMBOL" -> ",Broken,EQ,INE002A01018\n";
+            case "MISSING_NAME" -> "BROKEN,,EQ,INE002A01018\n";
+            default -> "BROKEN,Broken,,INE002A01018\n";
+        };
+        assertThatThrownBy(() -> OfficialNseSecurityMasterClient.parseListings(header+good+malformed))
+                .isInstanceOf(IllegalArgumentException.class).hasMessage("NSE_MASTER_INVALID_IDENTITY");
+    }
+    @Test void bulkParserRejectsDuplicateHeadersAndInconsistentRecordWidths() {
+        assertThatThrownBy(() -> OfficialNseSecurityMasterClient.parseListings("SYMBOL,SYMBOL,NAME OF COMPANY,SERIES,ISIN NUMBER\nONE,TWO,Company,EQ,INE009A01021\n"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> OfficialNseSecurityMasterClient.parseListings("SYMBOL,NAME OF COMPANY,SERIES,ISIN NUMBER\nEQUITY,Company,EQ,INE009A01021,EXTRA\n"))
+                .isInstanceOf(IllegalArgumentException.class).hasMessage("NSE_MASTER_INVALID_RECORD");
+    }
+
     @Test
     void listedEquitiesParsesCurrentNseCsvFixture() throws Exception {
         String csv = fixture();

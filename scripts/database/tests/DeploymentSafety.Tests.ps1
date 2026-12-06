@@ -44,7 +44,8 @@ Test 'denial requires explicit refusal and increasing REJECT counter, never time
  $script:Pod.status | Add-Member phase 'Running'
  $script:Pod.status | Add-Member podIP $script:Gate.PodIP
  $script:ProbeCounter=0
- function Get-VerifiedResearchRejectCounter {param($Gate);$script:ProbeCounter++;return $script:ProbeCounter}
+ function Get-DeploymentResearchEnforcementState {param($Gate);$script:ProbeCounter++;return @{Node='k3d-ai-investment-dev-server-0';PodChain='KUBE-POD-FW-A';PolicyChain='KUBE-NWPLCY-A';Fingerprint=('b'*64);Packets=[long]$script:ProbeCounter}}
+ function Get-DeploymentIsolationPolicyIdentity {param($Gate);return @{Uid='policy-uid';ResourceVersion='1'}}
  function Invoke-DeploymentNativeCommand {param($Program,$Arguments);if($script:ProbeError){throw 'binary unavailable'};return $script:NativeProbe}
  $script:NativeProbe=@{ExitCode=124;StdOut='';StdErr=''}
  Throws {Invoke-IsolationProbe gateway 10.42.0.1 8000 -Denied} '*REJECT proof failed*exit=124*'

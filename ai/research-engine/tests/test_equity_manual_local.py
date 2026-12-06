@@ -5,6 +5,7 @@ from fastapi.testclient import TestClient
 from app.opportunity_worker import OpportunityCycleWorker, ManualEtfAdmissionError
 from test_etf_manual_execution import repo
 from test_etf_preflight import ADMIN
+from test_radar_deployment_readiness import ready_deployment
 
 
 @pytest.mark.asyncio
@@ -56,7 +57,7 @@ def test_equity_503_contract_and_admin_gate(monkeypatch, repo):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('shortlist_limit', [1, 25])
-async def test_equity_ui_to_worker_execution_integration(monkeypatch, repo, shortlist_limit):
+async def test_equity_ui_to_worker_execution_integration(monkeypatch, repo, ready_deployment, shortlist_limit):
     """UI -> API -> worker -> status -> persisted-results, end to end.
 
     Exercises the real HTTP admission endpoint (not the worker method
@@ -129,7 +130,7 @@ def test_bounded_limit_rejected_before_worker_admission(monkeypatch, repo, limit
     assert repo.persistence.active_cycle_run('NSE') is None
 
 
-def test_equity_active_cycle_conflict_reports_specific_reason_not_generic_pause(monkeypatch, repo):
+def test_equity_active_cycle_conflict_reports_specific_reason_not_generic_pause(monkeypatch, repo, ready_deployment):
     """The distinct ETF_ACTIVE_CYCLE_REQUIRES_REVIEW admission refusal must
     reach the client as its own stable code (409), not be collapsed into
     the unrelated RECOVERY_PAUSED signal (Workstream 2 item 6)."""

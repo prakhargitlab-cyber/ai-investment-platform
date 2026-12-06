@@ -25,6 +25,7 @@ def store():
 async def test_post_accepts_coalesces_and_keeps_previous_radar(monkeypatch):
     from app import main
     from test_opportunity_cycle_identity import _browser_request
+    from test_radar_deployment_readiness import canonical_ready
     store = SqliteResearchPersistence()
     previous = publish(store, [snapshot()])
     # Also populate V14 dedicated global suggestion tables so radar has data
@@ -34,6 +35,11 @@ async def test_post_accepts_coalesces_and_keeps_previous_radar(monkeypatch):
                           fingerprint='fp-worker-prev')
     store.persist_global_suggestion_lifecycle(prev_scan, [prev_card])
     monkeypatch.setattr(main.repository, '_persistence', store)
+    monkeypatch.setattr(main.settings, 'research_live_enabled', True)
+    monkeypatch.setattr(main.settings, 'research_demo_enabled', False)
+    monkeypatch.setattr(main.settings, 'research_persistence_enabled', True)
+    monkeypatch.setattr(main.portfolio_orchestrator, 'radar_deployment_readiness',
+                        AsyncMock(return_value=canonical_ready()))
     monkeypatch.delattr(main.app.state, 'opportunity_worker', raising=False)
     entered, release = asyncio.Event(), asyncio.Event()
     captured = []

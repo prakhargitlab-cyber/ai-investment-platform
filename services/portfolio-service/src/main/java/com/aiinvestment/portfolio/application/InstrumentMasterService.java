@@ -207,6 +207,31 @@ public class InstrumentMasterService {
         return master;
     }
 
+    /** Explicit initializer only: the caller prevalidated both entire official lists and IV conflicts.
+     * Existing EQUITY may change type only after exact persisted identity/mapping verification.
+     * UUID, ISIN, primary listing and every provider mapping remain untouched. */
+    @Transactional
+    public EtfInitialization initializeVerifiedOfficialEtf(String isin, String symbol, String companyName) {
+        lockIdentity("ISIN:" + isin);
+        var existing = masters.findByNormalizedIsin(isin);
+        if (existing.isEmpty()) {
+            var created = canonicalizeSelectedOfficialEtf(isin, symbol, companyName);
+            if (!RadarCanonicalIdentity.valid(created, mappings.findByInstrumentId(created.getInstrumentId())))
+                throw new IllegalStateException("ETF_CANONICAL_IDENTITY_INVALID");
+            return new EtfInitialization(created.getInstrumentId(), "CREATED");
+        }
+        var master = existing.get();
+        if (!isin.equals(master.getIsin()) || !symbol.equals(master.getPrimarySymbol())
+                || (master.getAssetType() != com.aiinvestment.shared.domain.AssetType.EQUITY
+                    && master.getAssetType() != com.aiinvestment.shared.domain.AssetType.ETF)
+                || !RadarCanonicalIdentity.valid(master, mappings.findByInstrumentId(master.getInstrumentId())))
+            throw new IllegalStateException("ETF_CANONICAL_IDENTITY_INVALID");
+        boolean reclassify = master.getAssetType() == com.aiinvestment.shared.domain.AssetType.EQUITY;
+        if (reclassify) master.applyValidatedAssetType(com.aiinvestment.shared.domain.AssetType.ETF);
+        return new EtfInitialization(master.getInstrumentId(), reclassify ? "RECLASSIFIED" : "EXISTING");
+    }
+    public record EtfInitialization(UUID instrumentId, String outcome) {}
+
     private InstrumentMasterEntity canonicalizeOfficialSecurity(String isin, String symbol, String companyName, String source,
             com.aiinvestment.shared.domain.AssetType assetType) {
         String normalized = InstrumentMasterEntity.normalizeIsin(isin);

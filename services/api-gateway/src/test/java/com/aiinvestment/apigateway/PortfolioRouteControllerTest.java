@@ -183,11 +183,15 @@ class PortfolioRouteControllerTest {
                 .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isUnauthorized());
         assertThat(downstreamCalls.get()).isZero();
 
-        // A verified non-admin is forwarded with its own role (spoofed ADMIN header discarded) and refused downstream.
+        // A verified non-admin is rejected at the gateway.
+        // A spoofed ADMIN header must not bypass authentication.
         mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete(path)
-                .header("Authorization", "Bearer " + etfCancelJwt(secret, "USER")).header("X-AIP-User-Roles", "ADMIN"))
-                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isForbidden());
-        assertThat(seenRole.get()).isEqualTo("USER");
+                .header("Authorization", "Bearer " + etfCancelJwt(secret, "USER"))
+                .header("X-AIP-User-Roles", "ADMIN"))
+            .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isForbidden());
+
+        assertThat(downstreamCalls.get()).isZero();
+        assertThat(seenRole.get()).isNull();
 
         // A verified ADMIN reaches research-engine with the original method and exact path.
         mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete(path)
@@ -203,7 +207,7 @@ class PortfolioRouteControllerTest {
                 .header("Authorization", "Bearer " + etfCancelJwt(secret, "ADMIN")))
                 .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isMethodNotAllowed());
         assertThat(seenMethod.get()).isEqualTo("GET");
-        assertThat(downstreamCalls.get()).isEqualTo(3);
+        assertThat(downstreamCalls.get()).isEqualTo(2);
     }
 
     @Test

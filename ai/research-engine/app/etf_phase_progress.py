@@ -1,4 +1,5 @@
 """ETF-only observed work counters in the existing fenced selection JSON."""
+import re
 from copy import deepcopy
 
 PHASES = ('UNIVERSE_DISCOVERY', 'IDENTITY_VALIDATION', 'HISTORY_ONBOARDING',
@@ -78,3 +79,39 @@ def etf_phase_progress(run, baseline_rows=None, onboarding_rows=None):
     return {'version': 'ETF_PHASE_PROGRESS_V1', 'current_phase': recorded.get('current_phase'),
             'current_instrument_id': recorded.get('current_instrument_id'), 'phases': phases,
             'overall_percentage': None}
+
+
+EVIDENCE_CLASSES = ('VALID', 'NOT_ACQUIRED', 'ACQUISITION_FAILED', 'EVIDENCE_INCOMPLETE')
+# Fixed upper-case codes only (optionally CODE:SUBCODE...); anything else is dropped, never echoed.
+_REASON_CODE = re.compile(r'^(?:-|[A-Z][A-Z0-9_]{0,63}(?::[A-Za-z0-9_]{1,64}){0,2})$')
+MAX_EVIDENCE_REASONS_PER_CLASS = 50
+
+
+def evidence_outcome_summary(selection):
+    """Sanitized, read-only per-class and per-reason evidence counts, or None when none were recorded yet.
+
+    The raw value lives in the fenced selection JSON and is written incrementally while EVIDENCE_VALIDATION
+    runs (and so survives FAILED or CANCELLED cycles). Only whitelisted class names, code-shaped reason
+    keys and non-negative integer counts are returned: no provider payloads, free text or credentials.
+    """
+    raw = (selection or {}).get('evidence_outcome_summary')
+    if not isinstance(raw, dict) or not raw:
+        return None
+    classes, total = {}, 0
+    for klass in EVIDENCE_CLASSES:
+        bucket = raw.get(klass)
+        if not isinstance(bucket, dict):
+            continue
+        reasons = {}
+        for reason, count in bucket.items():
+            if (isinstance(reason, str) and _REASON_CODE.match(reason)
+                    and isinstance(count, int) and not isinstance(count, bool) and count >= 0):
+                reasons[reason] = count
+        reasons = dict(sorted(reasons.items(), key=lambda kv: (-kv[1], kv[0]))[:MAX_EVIDENCE_REASONS_PER_CLASS])
+        classes[klass] = {'count': sum(reasons.values()), 'reasons': reasons}
+        total += classes[klass]['count']
+    if not classes:
+        return None
+    return {'version': 'ETF_EVIDENCE_OUTCOME_SUMMARY_V1', 'classes': classes,
+            'reason_occurrences': total,
+            'note': 'A single instrument can contribute several requirement-level reasons.'}

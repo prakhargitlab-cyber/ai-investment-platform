@@ -3231,3 +3231,13 @@ tbody tr[class*="ownership-"] td {
   .etf-analysis-panels { grid-template-columns: 1fr; }
 }
 .radar-overall-unavailable { margin: 0.5rem 0; padding: 0.5rem 0.75rem; border-left: 4px solid currentColor; opacity: 0.85; }
+
+.etf-phase-bar { margin: 12px 0; padding: 12px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface-raised); }
+.etf-phase-bar h3 { margin: 0 0 6px; font-size: 14px; }
+.etf-phase-bar p { margin: 6px 0; font-size: 13px; overflow-wrap: anywhere; }
+.etf-phase-bar .bar-track { height: 12px; }
+.etf-phase-bar-counts { display: flex; flex-wrap: wrap; gap: 8px 20px; margin: 10px 0 0; }
+.etf-phase-bar-counts > div { min-width: 72px; }
+.etf-phase-bar-counts dt { font-size: 11px; color: var(--text-muted); }
+.etf-phase-bar-counts dd { margin: 2px 0 0; font-size: 15px; font-weight: 600; }
+.etf-phase-bar-note { font-size: 11px !important; color: var(--text-muted); }

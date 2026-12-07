@@ -947,6 +947,123 @@ const ETF_PHASES = [
   "PUBLICATION",
 ];
 
+const PHASE_TITLES: Record<string, string> = {
+  UNIVERSE_DISCOVERY: "Universe discovery",
+  IDENTITY_VALIDATION: "Identity validation",
+  HISTORY_ONBOARDING: "Historical onboarding",
+  FUNDAMENTAL_ACQUISITION: "Fundamental acquisition",
+  EVIDENCE_VALIDATION: "Evidence validation",
+  READINESS_EVALUATION: "Readiness evaluation",
+  SCORING_RANKING: "Scoring and ranking",
+  PUBLICATION: "Publication",
+};
+
+const isCount = (value: unknown): value is number =>
+  typeof value === "number" && Number.isInteger(value) && value >= 0;
+
+export type PhaseProcessing =
+  | { ok: false; phase: string | null }
+  | {
+      ok: true;
+      phase: string;
+      total: number;
+      recorded: number;
+      percent: number;
+      counts: Record<"succeeded" | "partial" | "failed" | "skipped" | "reused" | "in_progress" | "remaining", number>;
+    };
+
+/**
+ * Authoritative processing progress of the CURRENT phase: recorded terminal outcomes
+ * (succeeded + partial + failed + skipped + reused) over the phase total. IN_PROGRESS work and
+ * retry attempts are never counted. Any missing, malformed, legacy or contradictory counter
+ * fails closed (ok: false) instead of producing a percentage.
+ */
+export function phaseProcessingProgress(progress?: EtfPhaseProgress | null): PhaseProcessing {
+  const phase = typeof progress?.current_phase === "string" ? progress.current_phase : null;
+  if (!phase || !Array.isArray(progress?.phases)) return { ok: false, phase };
+  const row = progress.phases.find((r) => r && r.phase === phase);
+  if (!row || row.observed !== true) return { ok: false, phase };
+  const keys = ["total", "succeeded", "partial", "failed", "skipped", "reused", "in_progress", "remaining", "pending"] as const;
+  const v: Record<string, number> = {};
+  for (const key of keys) {
+    const value = row[key];
+    if (!isCount(value)) return { ok: false, phase }; // includes legacy rows without `partial`
+    v[key] = value;
+  }
+  const recorded = v.succeeded + v.partial + v.failed + v.skipped + v.reused;
+  if (v.total <= 0 || recorded > v.total) return { ok: false, phase };
+  if (v.remaining !== v.total - recorded || v.pending + v.in_progress !== v.remaining) return { ok: false, phase };
+  return {
+    ok: true,
+    phase,
+    total: v.total,
+    recorded,
+    percent: Math.round((recorded / v.total) * 1000) / 10,
+    counts: { succeeded: v.succeeded, partial: v.partial, failed: v.failed, skipped: v.skipped,
+      reused: v.reused, in_progress: v.in_progress, remaining: v.remaining },
+  };
+}
+
+export function EtfPhaseProcessingBar({
+  progress,
+  status,
+}: {
+  progress?: EtfPhaseProgress | null;
+  status?: string | null;
+}) {
+  const result = phaseProcessingProgress(progress);
+  const final = status === "FAILED" || status === "CANCELLED" || status === "COMPLETED";
+  const title = result.phase ? (PHASE_TITLES[result.phase] ?? humanize(result.phase)) : null;
+  return (
+    <section className="etf-phase-bar" aria-label="Current phase processing progress" data-testid="phase-processing-progress">
+      <h3>Phase processing progress</h3>
+      {!result.ok ? (
+        <p data-testid="phase-progress-unavailable">
+          {title ? title + " - " : ""}Phase progress unavailable
+        </p>
+      ) : (
+        <>
+          <p data-testid="phase-progress-label">
+            {title} - {result.recorded} of {result.total} outcomes recorded ({result.percent.toFixed(1)}%)
+          </p>
+          <div
+            className="bar-track"
+            role="progressbar"
+            aria-label={"Phase processing progress: " + title}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={result.percent}
+            aria-valuetext={`${result.recorded} of ${result.total} outcomes recorded, ${result.percent.toFixed(1)} percent`}
+          >
+            <span style={{ width: `${result.percent}%` }} />
+          </div>
+          <dl className="etf-phase-bar-counts">
+            {([
+              ["Succeeded", result.counts.succeeded],
+              ["Partial", result.counts.partial],
+              ["Failed", result.counts.failed],
+              ["Skipped", result.counts.skipped],
+              ["Reused", result.counts.reused],
+              ["In progress", result.counts.in_progress],
+              ["Remaining", result.counts.remaining],
+            ] as Array<[string, number]>).map(([label, value]) => (
+              <div key={label}>
+                <dt>{label}</dt>
+                <dd>{value}</dd>
+              </div>
+            ))}
+          </dl>
+        </>
+      )}
+      <p className="etf-phase-bar-note">
+        Recorded outcomes include failed, skipped and partial work; this is processing progress for this phase only, not
+        successful onboarding and not overall cycle progress.
+        {final ? ` Final counters of a ${String(status).toLowerCase()} cycle.` : ""}
+      </p>
+    </section>
+  );
+}
+
 export function EtfPhaseProgressPanel({
   progress,
 }: {
@@ -1519,6 +1636,7 @@ export function EtfRadar({ roles = [] }: { roles?: string[] } = {}) {
               errorCode={activeCycle.errorCode}
               pollError={activeCycle.pollError}
             />
+            <EtfPhaseProcessingBar progress={activeCycle.phaseProgress} status={activeCycle.status} />
             <EtfPhaseProgressPanel progress={activeCycle.phaseProgress} />
             {running && currentStage ? (
               <p className="etf-coverage-caveat">

@@ -680,8 +680,9 @@ async def etf_radar_cycle_lifecycle_status(cycle_id: UUID):
                     'stages': {'baseline': {'completed': baseline_count, 'total': official},
                                'onboarding': {'completed': onboarding_count, 'total': official}}}}
             if value is not None:
-                from app.etf_phase_progress import etf_phase_progress
+                from app.etf_phase_progress import etf_phase_progress, evidence_outcome_summary
                 value['etf_phase_progress'] = etf_phase_progress(run)
+                value['evidence_outcome_summary'] = evidence_outcome_summary(selection)
             return value
 
     if run_blocking is not None:

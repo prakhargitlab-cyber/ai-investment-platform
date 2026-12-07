@@ -56,3 +56,12 @@ def test_unobserved_phases_stay_unknown_not_zero():
     assert [p["phase"] for p in progress["phases"]] == list(PHASES)
     assert all(p["observed"] is False and p["total"] is None and p["succeeded"] is None for p in progress["phases"])
     assert progress["overall_percentage"] is None
+
+
+@pytest.mark.asyncio
+async def test_partial_is_a_separate_terminal_outcome_never_merged_into_succeeded():
+    history, _ = await run_with({"A": ["IN_PROGRESS", "SUCCEEDED"], "B": ["IN_PROGRESS", "PARTIAL"],
+                                 "C": ["IN_PROGRESS", "FAILED"], "D": ["SKIPPED"], "E": ["REUSED"]}, 7)
+    assert (history["succeeded"], history["partial"], history["failed"], history["skipped"], history["reused"]) == (1, 1, 1, 1, 1)
+    terminal = sum(history[k] for k in ("succeeded", "partial", "failed", "skipped", "reused"))
+    assert history["remaining"] == history["total"] - terminal == 2 and history["attempted"] == 3

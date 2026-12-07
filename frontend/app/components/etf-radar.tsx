@@ -961,6 +961,7 @@ export function EtfPhaseProgressPanel({
     "failed",
     "skipped",
     "reused",
+    "partial",
     "remaining",
     "in_progress",
   ];
@@ -999,7 +1000,9 @@ export function EtfPhaseProgressPanel({
               ) : (
                 <>
                   <dl>
-                    {labels.map((label) => (
+                    {labels
+                      .filter((label) => label !== "partial" || "partial" in (row ?? {}))
+                      .map((label) => (
                       <div key={label}>
                         <dt>{humanize(label)}</dt>
                         <dd>{finite(row?.[label]) ?? "Not recorded"}</dd>
@@ -1008,8 +1011,10 @@ export function EtfPhaseProgressPanel({
                   </dl>
                   {phase === "HISTORY_ONBOARDING" ? (
                     <p className="etf-history-note">
-                      Succeeded means history was stored. Failed and skipped
-                      instruments are not successfully onboarded.
+                      Succeeded means complete history was stored. Partial means
+                      verified recent bars were stored but coverage is incomplete.
+                      Failed and skipped instruments are not successfully
+                      onboarded.
                     </p>
                   ) : null}
                   <p>

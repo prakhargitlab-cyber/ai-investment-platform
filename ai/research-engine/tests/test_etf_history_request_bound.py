@@ -50,7 +50,7 @@ async def test_five_year_history_onboards_from_valid_fixture_within_window_bound
     assert result["status"] == "SUCCESS_WITH_DATA"
     assert result["observations"] == len(stored) == len(expected) > 1000
     assert result["windows_requested"] == provider.closes.await_count <= ETF_MAX_HISTORY_WINDOWS
-    assert "coverage" not in result  # complete: nothing is flagged partial
+    assert result["coverage"] == "COMPLETE" and result["persisted_sessions"] == len(stored)
     assert all((end - start).days <= ETF_HISTORY_WINDOW_DAYS for start, end in calls(provider))
 
 
@@ -130,3 +130,116 @@ async def test_repeat_run_after_complete_history_makes_no_requests(etf_repo):
     second = provider_serving(etf_repo)
     result = await _ensure_etf_history(etf_repo, META, now=NOW, checkpoint=cp, provider=second)
     assert result["status"] == "SUFFICIENT_EXISTING_HISTORY" and second.closes.await_count == 0
+
+
+# --- partial / insufficient coverage must never be counted as complete onboarding -------------------------------
+
+@pytest.mark.asyncio
+async def test_shallow_history_is_stored_but_reported_insufficient_not_complete(etf_repo):
+    cp = await checkpoint(etf_repo)
+    recent = sessions(etf_repo, NOW.date() - timedelta(days=80), NOW.date())
+    assert 30 < len(recent) < 252
+    provider = SimpleNamespace(closes=AsyncMock(return_value=[observation(d) for d in recent]))
+    result = await _ensure_etf_history(etf_repo, META, now=NOW, checkpoint=cp, provider=provider)
+    assert result["status"] == "SUCCESS_WITH_DATA"  # public status unchanged: verified bars were stored
+    assert result["coverage"] == "INSUFFICIENT_HISTORY" and result["persisted_sessions"] < 253
+    assert result["observations"] > 0 and provider.closes.await_count <= ETF_MAX_HISTORY_WINDOWS
+
+
+@pytest.mark.asyncio
+async def test_partial_result_reports_persisted_sessions_and_keeps_bar_provenance(etf_repo):
+    from app.historical_market_data import HistoricalPriceProviderError
+    cp = await checkpoint(etf_repo)
+    cutoff = NOW.date() - timedelta(days=500)
+    base = provider_serving(etf_repo, available_from=cutoff)
+
+    async def closes(instrument, *, start, end, **kwargs):
+        if end.date() <= cutoff:
+            raise HistoricalPriceProviderError(ETF_PROVIDER_NO_DATA_REASON)
+        return await base.closes.side_effect(instrument, start=start, end=end)
+    result = await _ensure_etf_history(etf_repo, META, now=NOW, checkpoint=cp,
+                                       provider=SimpleNamespace(closes=AsyncMock(side_effect=closes)))
+    stored = etf_repo.persistence.load_daily_market_bars({UUID(META["globalInstrumentId"])})
+    assert result["coverage"] == "PARTIAL_OLDER_HISTORY_UNAVAILABLE"
+    assert result["persisted_sessions"] == len(stored) > 0
+    assert {b.provider for b in stored} == {"YAHOO_FINANCE"} and all(b.source_url for b in stored)
+
+
+@pytest.mark.parametrize("payload,expected", [
+    ({"status": "SUCCESS_WITH_DATA", "coverage": "COMPLETE", "observations": 1300, "persisted_sessions": 1300}, "ACQUIRED"),
+    ({"status": "SUCCESS_WITH_DATA", "coverage": "PARTIAL_OLDER_HISTORY_UNAVAILABLE", "observations": 400}, "PARTIAL_HISTORY"),
+    ({"status": "SUCCESS_WITH_DATA", "coverage": "INSUFFICIENT_HISTORY", "observations": 40}, "INSUFFICIENT_TRADING_HISTORY"),
+    ({"status": "SUCCESS_WITH_DATA", "observations": 254}, "ACQUIRED"),  # legacy payload without coverage keeps its meaning
+    ({"status": "SUFFICIENT_EXISTING_HISTORY", "observations": 0}, "ACQUIRED"),
+])
+def test_published_candidate_status_distinguishes_partial_from_acquired(payload, expected):
+    from app.etf_full_universe import _classify_historical_acquisition
+    row = {"disposition": payload["status"], "payload": payload}
+    assert _classify_historical_acquisition(row)["status"] == expected
+
+
+async def run_cycle_with(repo, result_payload, *, seed=None):
+    import httpx
+    from test_etf_full_universe import universe
+    from test_etf_historical_acquisition_attribution import _full_coverage_handler
+    from app.etf_full_universe import run_full_etf_cycle
+    rows, csv = universe(1)
+    cp = await checkpoint(repo)
+    source = SimpleNamespace(active_global_etfs=AsyncMock(return_value=rows))
+
+    async def history_acquirer(repository, row, *, now, checkpoint):
+        return result_payload
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_full_coverage_handler(rows, csv))) as client:
+        await run_full_etf_cycle(repo, source, checkpoint=cp, cycle_id=cp.cycle_id, identity_headers={}, client=client,
+                                 clock=lambda: NOW, sleep=AsyncMock(), history_acquirer=history_acquirer)
+    from app.etf_phase_progress import etf_phase_progress
+    run = repo.persistence.cycle_run(cp.cycle_id) if hasattr(repo.persistence, "cycle_run") else None
+    return cp, rows, etf_phase_progress(run) if run else None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload,succeeded,partial", [
+    ({"status": "SUCCESS_WITH_DATA", "coverage": "COMPLETE", "observations": 1300}, 1, 0),
+    ({"status": "SUCCESS_WITH_DATA", "coverage": "PARTIAL_OLDER_HISTORY_UNAVAILABLE", "observations": 400}, 0, 1),
+    ({"status": "SUCCESS_WITH_DATA", "coverage": "INSUFFICIENT_HISTORY", "observations": 40}, 0, 1),
+])
+async def test_onboarding_counters_never_count_incomplete_coverage_as_succeeded(etf_repo, payload, succeeded, partial):
+    cp, rows, progress = await run_cycle_with(etf_repo, {"provider": "YAHOO_FINANCE", **payload})
+    history = next(p for p in progress["phases"] if p["phase"] == "HISTORY_ONBOARDING")
+    assert (history["succeeded"], history["partial"], history["failed"]) == (succeeded, partial, 0)
+    terminal = sum(history[k] for k in ("succeeded", "failed", "skipped", "reused", "partial"))
+    assert terminal <= history["total"] and history["remaining"] == history["total"] - terminal
+    assert progress["overall_percentage"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("coverage,expect_partial,expect_reused", [
+    ("PARTIAL_OLDER_HISTORY_UNAVAILABLE", 1, 0), ("INSUFFICIENT_HISTORY", 1, 0), ("COMPLETE", 0, 1)])
+async def test_resumed_checkpoint_keeps_partial_label_and_makes_no_new_request(etf_repo, coverage, expect_partial, expect_reused):
+    """ETF_ONBOARD already finished before the restart: the resumed pass must not re-request and must not relabel it."""
+    import httpx
+    from app.cycle_checkpoint import CandidateState
+    from app.etf_full_universe import run_full_etf_cycle
+    from app.etf_phase_progress import etf_phase_progress
+    from test_etf_full_universe import universe
+    from test_etf_historical_acquisition_attribution import _full_coverage_handler
+    rows, csv = universe(1)
+    cp = await checkpoint(etf_repo)
+    isin = rows[0]["isin"]
+    await cp.start("ETF_ONBOARD", isin)
+    await cp.finish("ETF_ONBOARD", isin, CandidateState.COMPLETED, disposition="SUCCESS_WITH_DATA",
+                    payload={"status": "SUCCESS_WITH_DATA", "coverage": coverage, "observations": 400})
+    acquirer = AsyncMock()
+    source = SimpleNamespace(active_global_etfs=AsyncMock(return_value=rows))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler(rows, csv))) as client:
+        await run_full_etf_cycle(etf_repo, source, checkpoint=cp, cycle_id=cp.cycle_id, identity_headers={}, client=client,
+                                 clock=lambda: NOW, sleep=AsyncMock(), history_acquirer=acquirer)
+    acquirer.assert_not_awaited()
+    history = next(p for p in etf_phase_progress(etf_repo.persistence.cycle_run(cp.cycle_id))["phases"]
+                   if p["phase"] == "HISTORY_ONBOARDING")
+    assert (history["partial"], history["reused"], history["succeeded"]) == (expect_partial, expect_reused, 0)
+
+
+def _handler(rows, csv):
+    from test_etf_historical_acquisition_attribution import _full_coverage_handler
+    return _full_coverage_handler(rows, csv)

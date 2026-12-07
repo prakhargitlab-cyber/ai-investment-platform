@@ -4,7 +4,8 @@ from copy import deepcopy
 PHASES = ('UNIVERSE_DISCOVERY', 'IDENTITY_VALIDATION', 'HISTORY_ONBOARDING',
           'FUNDAMENTAL_ACQUISITION', 'EVIDENCE_VALIDATION', 'READINESS_EVALUATION',
           'SCORING_RANKING', 'PUBLICATION')
-STATES = {'IN_PROGRESS', 'SUCCEEDED', 'FAILED', 'SKIPPED', 'REUSED'}
+# PARTIAL: work finished and verified data was stored, but coverage is incomplete (never counted as SUCCEEDED).
+STATES = {'IN_PROGRESS', 'SUCCEEDED', 'FAILED', 'SKIPPED', 'REUSED', 'PARTIAL'}
 
 
 async def record_etf_phase(checkpoint, selection, phase, *, total=None, events=(),
@@ -30,7 +31,7 @@ async def record_etf_phase(checkpoint, selection, phase, *, total=None, events=(
         item = row['items'].setdefault(key, {'attempts': 0, 'failed_attempts': 0})
         if state == 'IN_PROGRESS':
             item['attempts'] += 1
-        elif state in {'SUCCEEDED', 'FAILED'} and item['attempts'] == 0:
+        elif state in {'SUCCEEDED', 'FAILED', 'PARTIAL'} and item['attempts'] == 0:
             item['attempts'] = 1
         if state == 'FAILED' and item.get('state') != 'FAILED':
             item['failed_attempts'] += 1
@@ -59,18 +60,18 @@ def etf_phase_progress(run, baseline_rows=None, onboarding_rows=None):
                   'unit': 'SOURCE_SNAPSHOTS' if name == 'UNIVERSE_DISCOVERY' else
                           'RESULT_PAYLOADS' if name == 'PUBLICATION' else 'INSTRUMENTS'}
         fields = ('total', 'pending', 'attempted', 'attempt_count', 'succeeded', 'failed',
-                  'failed_attempts', 'skipped', 'reused', 'remaining', 'in_progress')
+                  'failed_attempts', 'skipped', 'reused', 'partial', 'remaining', 'in_progress')
         if row is None:
             values.update({field: None for field in fields})
         else:
             items = list(row['items'].values())
             count = lambda state: sum(item['state'] == state for item in items)
-            terminal = sum(count(state) for state in ('SUCCEEDED', 'FAILED', 'SKIPPED', 'REUSED'))
+            terminal = sum(count(state) for state in ('SUCCEEDED', 'FAILED', 'SKIPPED', 'REUSED', 'PARTIAL'))
             total = row.get('total')
             values.update(total=total, attempted=sum(item['attempts'] > 0 for item in items),
                 attempt_count=sum(item['attempts'] for item in items), succeeded=count('SUCCEEDED'),
                 failed=count('FAILED'), failed_attempts=sum(item['failed_attempts'] for item in items),
-                skipped=count('SKIPPED'), reused=count('REUSED'), in_progress=count('IN_PROGRESS'),
+                skipped=count('SKIPPED'), reused=count('REUSED'), partial=count('PARTIAL'), in_progress=count('IN_PROGRESS'),
                 remaining=None if total is None else total-terminal,
                 pending=None if total is None else total-len(items))
         phases.append(values)

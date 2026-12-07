@@ -266,7 +266,12 @@ def _classify_historical_acquisition(onboard_row):
     disposition = onboard_row.get('disposition')
     reason = payload.get('reason') or onboard_row.get('failure_reason')
     observations = payload.get('observations')
-    if disposition in ('SUCCESS_WITH_DATA', 'SUFFICIENT_EXISTING_HISTORY'):
+    coverage = payload.get('coverage')
+    if disposition == 'SUCCESS_WITH_DATA' and coverage == 'PARTIAL_OLDER_HISTORY_UNAVAILABLE':
+        status = 'PARTIAL_HISTORY'  # verified recent bars stored; older history unavailable from the provider
+    elif disposition == 'SUCCESS_WITH_DATA' and coverage == 'INSUFFICIENT_HISTORY':
+        status = 'INSUFFICIENT_TRADING_HISTORY'
+    elif disposition in ('SUCCESS_WITH_DATA', 'SUFFICIENT_EXISTING_HISTORY'):
         status = 'ACQUIRED'
     elif disposition == 'SUCCESS_EMPTY':
         status = 'INSUFFICIENT_TRADING_HISTORY'
@@ -286,7 +291,10 @@ def _classify_historical_acquisition(onboard_row):
         status = 'PROVIDER_UNAVAILABLE'
     else:
         status = 'NOT_ATTEMPTED'
-    return {'status': status, 'reason': reason, 'observations': observations}
+    result = {'status': status, 'reason': reason, 'observations': observations}
+    if coverage is not None:
+        result.update(coverage=coverage, persisted_sessions=payload.get('persisted_sessions'))
+    return result
 
 
 _SAFE_REASON = re.compile(r'^[A-Z][A-Z0-9_]{0,63}(?::[A-Z][A-Z0-9_]{0,63})?')
@@ -355,12 +363,15 @@ async def _ensure_etf_history(repository, row, *, now, checkpoint, provider=None
         start_date = max(start_date, listed)  # never request sessions before the ETF was listed
     sessions = dict(completed_sessions('NSE', schedules, exceptions, start_date, now.date(), now))
     symbol = row['primarySymbol']
-    present = {b.trading_date for b in bars
-               if b.global_instrument_id == key and b.currency == 'INR' and b.source_mode == 'REAL'
-               and b.provider in {'NSE', 'YAHOO_FINANCE', 'YAHOO_FINANCE_MCP'}
-               and b.provider_symbol in {symbol, symbol + '.NS'} and b.source_url
-               and b.close is not None and b.close.is_finite() and b.close > 0
-               and b.trading_date in sessions and sessions[b.trading_date] <= b.retrieved_at <= now}
+    def valid_present(stored):
+        return {b.trading_date for b in stored
+                if b.global_instrument_id == key and b.currency == 'INR' and b.source_mode == 'REAL'
+                and b.provider in {'NSE', 'YAHOO_FINANCE', 'YAHOO_FINANCE_MCP'}
+                and b.provider_symbol in {symbol, symbol + '.NS'} and b.source_url
+                and b.close is not None and b.close.is_finite() and b.close > 0
+                and b.trading_date in sessions and sessions[b.trading_date] <= b.retrieved_at <= now}
+
+    present = valid_present(bars)
     # A leading gap is not re-requested every cycle: without a known listing date the first stored session is the
     # provider's earliest data; with one, only a gap longer than two weeks after listing is still worth a request.
     if len(present) >= TRADING_SESSIONS_PER_YEAR + 1 and (listed is None or min(present) - max(start_date, listed or start_date) <= timedelta(days=14)):
@@ -396,6 +407,14 @@ async def _ensure_etf_history(repository, row, *, now, checkpoint, provider=None
             windows.append((span_start, window_end))
             span_start = window_end
     requested_windows = 0
+
+    async def persisted_sessions():
+        # Read-only recount of verified stored sessions (no provider request): coverage is judged on what is
+        # actually persisted, not on how many rows this call happened to write.
+        stored = await repository._run_blocking_persistence(lambda: repository.persistence.load_daily_market_bars({key}))
+        # Same selection the scorer uses for history_observations, so coverage and scoring cannot disagree.
+        from app.etf_history_selection import select_etf_history_bars
+        return len(select_etf_history_bars(stored, key, now=now)[0])
     for start, end in reversed(windows):
         # The same persisted request ceiling covers Yahoo as well as NSE.
         if before_request is not None:
@@ -414,11 +433,18 @@ async def _ensure_etf_history(repository, row, *, now, checkpoint, provider=None
                 return {**result, 'status': 'SUCCESS_WITH_DATA', 'observations': written,
                         'coverage': 'PARTIAL_OLDER_HISTORY_UNAVAILABLE', 'windows_requested': requested_windows,
                         'unavailable_window': [start.isoformat(), end.isoformat()],
-                        'reason': 'PROVIDER_RETURNED_NO_DATA_FOR_OLDER_WINDOW'}
+                        'reason': 'PROVIDER_RETURNED_NO_DATA_FOR_OLDER_WINDOW',
+                        'persisted_sessions': await persisted_sessions()}
             return {**result, 'observations': written, 'windows_requested': requested_windows}
-    return {**result, 'observations': written,
-            'status': 'SUCCESS_WITH_DATA' if written else 'SUCCESS_EMPTY',
-            'windows_requested': requested_windows}
+    outcome = {**result, 'observations': written, 'status': 'SUCCESS_WITH_DATA' if written else 'SUCCESS_EMPTY',
+               'windows_requested': requested_windows}
+    if written:
+        # SUCCESS_WITH_DATA keeps its public meaning ("verified bars were stored"); `coverage` says whether the
+        # stored history has usable depth. Fewer than one year of sessions is never complete.
+        count = await persisted_sessions()
+        outcome.update(persisted_sessions=count, coverage=(
+            'COMPLETE' if count >= TRADING_SESSIONS_PER_YEAR + 1 else 'INSUFFICIENT_HISTORY'))
+    return outcome
 
 
 async def _acquire_fund_identity(repository, selection, checkpoint, client, now, fetcher):
@@ -607,8 +633,11 @@ async def run_full_etf_cycle(repository, orchestrator, *, checkpoint, cycle_id, 
         for item in selection['universe']:
             previous = checkpoint.restorable('ETF_ONBOARD', item['isin'])
             if not item['canonical'] or previous:
+                prior = (previous or {}).get('payload') or {}
+                partial_prior = bool(previous) and prior.get('status') == 'SUCCESS_WITH_DATA' and \
+                    prior.get('coverage', 'COMPLETE') != 'COMPLETE'
                 await record_etf_phase(checkpoint, selection, 'HISTORY_ONBOARDING',
-                    events=[(item['isin'], 'REUSED' if previous else 'SKIPPED')])
+                    events=[(item['isin'], 'PARTIAL' if partial_prior else 'REUSED' if previous else 'SKIPPED')])
                 continue
             owned = await checkpoint.run()
             if not owned or owned['status'] != 'RUNNING' or owned.get('owner_id') != checkpoint.owner_id:
@@ -627,9 +656,13 @@ async def run_full_etf_cycle(repository, orchestrator, *, checkpoint, cycle_id, 
                               else CandidateState.RETRYABLE_FAILURE)
             await checkpoint.finish('ETF_ONBOARD', item['isin'], history_state,
                 disposition=history_result['status'], payload=history_result)
-            await record_etf_phase(checkpoint, selection, 'HISTORY_ONBOARDING', events=[(item['isin'],
-                {'SUCCESS_WITH_DATA': 'SUCCEEDED', 'SUFFICIENT_EXISTING_HISTORY': 'REUSED',
-                 'SUCCESS_EMPTY': 'SKIPPED'}.get(history_result['status'], 'FAILED'))])
+            # SUCCEEDED means complete usable history only; stored-but-partial or too-shallow history is PARTIAL.
+            # A missing `coverage` key (injected/legacy acquirer) keeps the previous SUCCEEDED meaning.
+            history_event = ('PARTIAL' if history_result['status'] == 'SUCCESS_WITH_DATA'
+                             and history_result.get('coverage', 'COMPLETE') != 'COMPLETE' else
+                             {'SUCCESS_WITH_DATA': 'SUCCEEDED', 'SUFFICIENT_EXISTING_HISTORY': 'REUSED',
+                              'SUCCESS_EMPTY': 'SKIPPED'}.get(history_result['status'], 'FAILED'))
+            await record_etf_phase(checkpoint, selection, 'HISTORY_ONBOARDING', events=[(item['isin'], history_event)])
         # Optional, strictly approved document acquisition before final scoring.
         # This is deliberately not a discovery crawler or an expanded source
         # allowlist. Resumed cycles skip completed document outcomes stored in

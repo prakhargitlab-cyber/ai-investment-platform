@@ -36,11 +36,13 @@ def repo():
     store._connection.close()
 
 
-def snapshot(*, volume=True, age=0, undated=False):
+def snapshot(*, volume=True, age=0, undated=False, final_session=False, status="Closed"):
     stamp = NOW - timedelta(days=age)
-    return {"data": {"timestamp": None if undated else stamp.strftime("%d-%b-%Y %H:%M:%S"),
+    # final_session: the exchange's post-close final stamp (16:00:00 IST), i.e. a verified completed-session volume.
+    shown = stamp.replace(hour=16, minute=0, second=0) if final_session else stamp
+    return {"data": {"timestamp": None if undated else shown.strftime("%d-%b-%Y %H:%M:%S"),
         "navDate": stamp.strftime("%d-%b-%Y"), "totals": {"volume": 500000, "value": 50000000},
-        "aduCount": {"advances": 1}, "marketStatus": {"marketStatus": "Closed"},
+        "aduCount": {"advances": 1}, "marketStatus": {"marketStatus": status},
         "data": [{"symbol": "TESTETF", "series": "EQ", "identifier": "TESTETFEQN",
                   "lastPrice": 100, "totalTradedVolume": 500000 if volume else None, "nav": 99.5}]}}
 
@@ -101,7 +103,7 @@ async def test_official_identity_conflict_blocks_quotes_and_writes(repo):
 
 @pytest.mark.asyncio
 async def test_realistic_fresh_history_and_volume_can_rank_under_existing_rules(repo):
-    await ingest(repo)
+    await ingest(repo, snapshot(final_session=True))   # verified completed-session volume (P2 policy)
     for i in range(260):
         repo.persistence.upsert_daily_market_bar(DailyMarketBar(global_instrument_id=ID,
             trading_date=NOW.date() - timedelta(days=259-i), close=Decimal("100") + Decimal(i)/2,
@@ -111,6 +113,26 @@ async def test_realistic_fresh_history_and_volume_can_rank_under_existing_rules(
     assert len(result.ranked) == 1
     assert result.ranked[0].recommendation in {"OPPORTUNITY", "STRONG_OPPORTUNITY"}
     assert result.ranked[0].rule_engine_result.overall_score > 60
+    assert result.ranked[0].liquidity_evidence["volume_session"]["state"] == "COMPLETE"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("variant,kw,reason", [
+    ("stamp before the close", dict(), "SOURCE_TIMESTAMP_BEFORE_SESSION_CLOSE"),
+    ("market still open", dict(final_session=True, status="Open"), "MARKET_NOT_CLOSED")])
+async def test_provisional_intraday_volume_cannot_rank_even_with_fresh_history(repo, variant, kw, reason):
+    await ingest(repo, snapshot(**kw))
+    for i in range(260):
+        repo.persistence.upsert_daily_market_bar(DailyMarketBar(global_instrument_id=ID,
+            trading_date=NOW.date() - timedelta(days=259-i), close=Decimal("100") + Decimal(i)/2,
+            currency="INR", provider="NSE", source_mode="REAL", source_url="https://www.nseindia.com/fixture",
+            retrieved_at=NOW))
+    result = run_etf_radar_cycle([META], repo.persistence, now=NOW)
+    assert not result.ranked or all(c.recommendation not in {"OPPORTUNITY", "STRONG_OPPORTUNITY"} for c in result.ranked)
+    candidate = result.candidates[0]
+    assert candidate.recommendation == "INSUFFICIENT_DATA"
+    assert candidate.liquidity_evidence["volume_session"]["reason"] == reason
+    assert candidate.liquidity_evidence["hold_reason"] == "LIQUIDITY_EVIDENCE_UNVERIFIED"
 
 
 @pytest.mark.asyncio

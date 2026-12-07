@@ -37,6 +37,27 @@ def research_overview(ranked):
     return [{**c, 'overview_rank': n} for n, c in enumerate(ordered[:10], 1)]
 
 
+def liquidity_session_verified(candidate, volume=None):
+    """The candidate's recorded P2 evidence is a COMPLETE exchange session under the current policy.
+
+    Absent (legacy), malformed, provisional, conflicting or held evidence is never verified. When ``volume`` is given it
+    must be the same observation that was assessed, so a fact refreshed between the two reads cannot inherit the proof.
+    """
+    from app.etf_rule_engine import LIQUIDITY_POLICY_VERSION
+    evidence = candidate.get('liquidity_evidence')
+    session = evidence.get('volume_session') if isinstance(evidence, dict) else None
+    if (not isinstance(session, dict) or evidence.get('policy') != LIQUIDITY_POLICY_VERSION
+            or evidence.get('hold_reason') is not None or session.get('state') != 'COMPLETE'):
+        return False
+    if volume is None:
+        return True
+    metadata = volume.provenance.source_metadata
+    observed = metadata.get('session') if isinstance(metadata, dict) else None
+    return (isinstance(observed, dict) and volume.as_of_date is not None
+            and session.get('session_date') == volume.as_of_date.isoformat()
+            and session.get('source_timestamp') == observed.get('timestamp'))
+
+
 def enrich_candidate(candidate, *, now):
     factors = (candidate.get('rule_engine_result') or {}).get('factor_results', [])
     candidate['positive_signals'] = [f['factor'] for f in factors
@@ -54,12 +75,12 @@ def enrich_candidate(candidate, *, now):
     candidate['research_readiness'] = readiness
     candidate['entry_assessment'] = {
         'classification': 'INSUFFICIENT_EVIDENCE', 'price_band': None,
-        'conditions': ['Entry assessment requires verified same-session price, volume, spread and NAV, usable history, and mandatory readiness. A research score alone is not an entry signal.'],
+        'conditions': ['Entry assessment requires verified same-session price, completed-session volume, spread and NAV, usable history, and mandatory readiness. A research score alone is not an entry signal.'],
         'calculated_at': now.isoformat(), 'methodology': 'ENTRY_EVIDENCE_V1'}
     inputs = candidate.get('entry_inputs', {})
     needed = ('premium_percent', 'momentum_percent', 'return_1m_percent', 'spread_percent', 'volume')
     mandatory_ready = (readiness.get('summary') or {}).get('ready_for_analysis') is True
-    if (evaluated and mandatory_ready and inputs.get('verified') is True
+    if (evaluated and mandatory_ready and inputs.get('verified') is True and liquidity_session_verified(candidate)
             and all(inputs.get(k) is not None for k in needed) and inputs.get('current')):
         try:
             p, m, r, spread, volume = (Decimal(str(inputs[k])) for k in needed)
@@ -93,7 +114,8 @@ def enrich_candidate(candidate, *, now):
                         if r.get('role') in {'MANDATORY', 'SUPPORTING'} and r.get('status') != 'READY_FRESH']
     candidate['missing_data'] = list(dict.fromkeys([*(candidate.get('missing_data') or []), *requirement_gaps, *unavailable]))
     classification = candidate['entry_assessment']['classification']
-    actionable = evaluated and mandatory_ready and not missing and classification == 'FAVORABLE_ENTRY_ZONE' and candidate.get('recommendation') in {'OPPORTUNITY', 'STRONG_OPPORTUNITY'}
+    blocked = any(g.get('triggered') and g.get('severity') == 'BLOCKING' for g in (gates or []))
+    actionable = evaluated and mandatory_ready and not missing and not blocked and classification == 'FAVORABLE_ENTRY_ZONE' and candidate.get('recommendation') in {'OPPORTUNITY', 'STRONG_OPPORTUNITY'}
     candidate['actionable_recommendation'] = {
         'status': classification if evaluated and mandatory_ready and not missing else 'INSUFFICIENT_EVIDENCE',
         'is_actionable': actionable,
@@ -122,16 +144,24 @@ METRIC_UNITS = {'expense_ratio': 'PERCENT_PA', 'aum': 'INR', 'fund_age': 'YEARS'
                 'data_completeness': 'FRACTION'}
 
 
-def _entry_session_verified(key, price, volume, spread, nav, *, now, candidate, calculated):
-    """A fund NAV may have a different issuer; market observations share a venue."""
+def _entry_session_verified(key, price, volume, spread, nav, *, now, candidate, calculated, trading_calendar=None):
+    """A fund NAV may have a different issuer; market observations share a venue.
+
+    Volume must also be proven final for a completed exchange session (P2), both by the evidence recorded for this
+    candidate and by re-assessing this very fact against the official calendar. Without a calendar nothing is proven.
+    """
     from urllib.parse import urlsplit
     from app.etf_evidence import EtfMetric, etf_freshness
+    from app.etf_liquidity_session import assess_volume_session
     readiness = candidate.get('research_readiness') or {}
     if (candidate.get('disposition') != 'EVALUATED'
             or (readiness.get('summary') or {}).get('ready_for_analysis') is not True
             or any(value is None for value in (price, volume, spread, nav))):
         return False
     try:
+        if (not liquidity_session_verified(candidate, volume)
+                or not assess_volume_session(volume, trading_calendar).verified):
+            return False
         if (any(f.instrument_id != key for f in (price, volume, spread, nav))
                 or price.unit != nav.currency or nav.currency != 'INR'
                 or volume.unit not in {'UNITS', 'units', 'shares', 'SHARES'}
@@ -188,7 +218,8 @@ def _entry_session_verified(key, price, volume, spread, nav, *, now, candidate, 
         return False
 
 
-def screening_evidence(store, key, selected, candidate, *, now):
+def screening_evidence(store, key, selected, candidate, *, now, trading_calendar=None):
+    """``trading_calendar`` is the cycle's read-only (schedules, exceptions) snapshot; absent means entry stays unverified."""
     from datetime import date
     from app.etf_evidence import EtfMetric, etf_freshness
     from app.etf_metrics import compute_etf_deterministic_metrics, EtfMetricId
@@ -234,9 +265,11 @@ def screening_evidence(store, key, selected, candidate, *, now):
     calculated = compute_etf_deterministic_metrics(key, bars)
     price, nav, spread, volume = (selected.get(k) for k in ('MARKET_PRICE', 'NAV', 'BID_ASK_SPREAD', 'TRADING_VOLUME'))
     current = _entry_session_verified(key, price, volume, spread, nav, now=now,
-                                      candidate=candidate, calculated=calculated)
+                                      candidate=candidate, calculated=calculated, trading_calendar=trading_calendar)
     entry_inputs = {'current': current, 'verified': current,
-        'reason': None if current else 'ALIGNED_VERIFIED_MARKET_AND_NAV_SESSION_REQUIRED',
+        'reason': None if current else 'COMPLETED_SESSION_VOLUME_REQUIRED'
+        if volume is not None and not liquidity_session_verified(candidate)
+        else 'ALIGNED_VERIFIED_MARKET_AND_NAV_SESSION_REQUIRED',
         'premium_percent': str((price.value/nav.nav-1)*100) if current else None,
         'momentum_percent': str(calculated.get(EtfMetricId.MOMENTUM_50_200).value) if calculated.get(EtfMetricId.MOMENTUM_50_200).value is not None else None,
         'return_1m_percent': str(calculated.get(EtfMetricId.RETURN_1M).value) if calculated.get(EtfMetricId.RETURN_1M).value is not None else None,

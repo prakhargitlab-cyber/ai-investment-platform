@@ -40,8 +40,8 @@ from app.etf_evidence import EtfMetric
 from app.etf_metrics import compute_etf_deterministic_metrics, usable_close_series, MOMENTUM_LONG_WINDOW
 from app.etf_readiness import evaluate_etf_readiness, _DERIVED_METRIC_MAX_AGE_DAYS
 from app.etf_rule_engine import (
-    ETF_RULE_ENGINE_VERSION, EtfRecommendation, EtfRiskGate, EtfRuleEngineInput, EtfRuleEngineResult,
-    derive_etf_recommendation, evaluate_etf_risk_gates, score_etf,
+    ETF_RULE_ENGINE_VERSION, LIQUIDITY_POLICY_VERSION, EtfRecommendation, EtfRiskGate, EtfRuleEngineInput, EtfRuleEngineResult,
+    assess_etf, derive_etf_recommendation, evaluate_etf_risk_gates, score_etf,
 )
 from app.etf_universe import EtfAdmissionDecision, EtfAdmissionOutcome, admit_etf_candidates
 
@@ -101,6 +101,8 @@ class EtfCycleCandidateResult:
     rank: int | None = None
     fund_name: str | None = None
     research_readiness: dict | None = None
+    # P2 diagnostics: completed-session state of the volume evidence, authoritative vs sensitivity outcome, hold reason.
+    liquidity_evidence: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -112,6 +114,8 @@ class EtfCycleResult:
     candidates: tuple[EtfCycleCandidateResult, ...]
     ranked: tuple[EtfCycleCandidateResult, ...]
     excluded_by_reason: dict[str, int]
+    # Policy this result was produced under. Cycles published before P2 carry no such key and are never rewritten.
+    policy_version: str = LIQUIDITY_POLICY_VERSION
 
 
 def _json_default(obj):
@@ -135,8 +139,22 @@ def etf_cycle_result_to_dict(result: EtfCycleResult) -> dict:
     from app.etf_screening import enrich_candidate
     for candidate in [*payload['candidates'], *payload['ranked']]:
         enrich_candidate(candidate, now=result.as_of)
+        hold = (candidate.get('liquidity_evidence') or {}).get('hold_reason')
+        if hold:
+            candidate['missing_data'] = list(dict.fromkeys([*(candidate.get('missing_data') or []), hold]))
     payload["universe_count"] = len(result.candidates)
     return payload
+
+
+def _trading_calendar(store):
+    """(schedules, exceptions) for NSE from existing persisted calendar rows, or None. Read-only; never seeds."""
+    try:
+        schedules = tuple(store.load_market_schedules({'NSE', 'XNSE'}))
+        exceptions = tuple(store.load_market_calendar_exceptions({'NSE', 'XNSE'}))
+    except Exception as exc:  # fail closed: volume stays provisional, the cycle is not aborted
+        logger.warning('etf_trading_calendar_unavailable exceptionClass=%s', type(exc).__name__)
+        return None
+    return (schedules, exceptions) if schedules else None
 
 
 def _bars(store, instrument_id: UUID, *, now=None):
@@ -181,7 +199,8 @@ def _subtype_for(decision: EtfAdmissionDecision, profile_lookup) -> str | None:
 
 
 def evaluate_admitted_etf(decision: EtfAdmissionDecision, store, *, now: datetime,
-                           profile_lookup=None, historical_failure_reason: str | None = None) -> EtfCycleCandidateResult:
+                           profile_lookup=None, historical_failure_reason: str | None = None,
+                           trading_calendar=None) -> EtfCycleCandidateResult:
     """Score a single ADMITTED candidate. Never raises for an ordinary data
     gap -- those become EVALUATED-with-INSUFFICIENT_DATA-recommendation
     rather than aborting the candidate, except for a genuine exception from
@@ -225,13 +244,14 @@ def evaluate_admitted_etf(decision: EtfAdmissionDecision, store, *, now: datetim
             tracking_difference_fact=_fact(store, instrument_id, EtfMetric.TRACKING_DIFFERENCE),
             expense_ratio_fact=_fact(store, instrument_id, EtfMetric.EXPENSE_RATIO),
             aum_fact=_fact(store, instrument_id, EtfMetric.AUM), holdings=_holdings(store, instrument_id), now=now,
+            trading_calendar=trading_calendar if trading_calendar is not None else _trading_calendar(store),
         )
     except Exception as exc:
         return EtfCycleCandidateResult(instrument_id, decision.symbol, EtfCycleDisposition.TECHNICAL_FAILURE,
             f"EVIDENCE_LOOKUP_FAILED:{type(exc).__name__}:{str(exc)[:160]}", **presentation)
-    result = score_etf(rule_input)
-    gates = evaluate_etf_risk_gates(rule_input, result)
-    recommendation = derive_etf_recommendation(result, gates)
+    assessment = assess_etf(rule_input)
+    result, gates, recommendation = assessment.result, assessment.gates, assessment.recommendation
+    presentation['liquidity_evidence'] = assessment.liquidity_evidence
     subtype = _subtype_for(decision, profile_lookup)
     return EtfCycleCandidateResult(instrument_id, decision.symbol, EtfCycleDisposition.EVALUATED, "EVALUATED",
         subtype=subtype, rule_engine_result=result, risk_gates=tuple(gates), recommendation=str(recommendation), **presentation)
@@ -240,7 +260,8 @@ def evaluate_admitted_etf(decision: EtfAdmissionDecision, store, *, now: datetim
 def run_etf_radar_cycle(rows: list[dict], store, *, now: datetime | None = None, cycle_id: UUID | None = None,
                          correlation_id: str | None = None, top_n: int | None = 10,
                          profile_lookup: Callable[[UUID], object | None] | None = None,
-                         historical_acquisition_failures: dict | None = None) -> EtfCycleResult:
+                         historical_acquisition_failures: dict | None = None,
+                         trading_calendar=None) -> EtfCycleResult:
     """Deterministic, synchronous ETF Radar cycle over already-persisted
     evidence. Performs no provider acquisition of its own -- `rows` is the
     caller-supplied canonical universe (e.g. from CanonicalEtfUniverse), and
@@ -255,6 +276,10 @@ def run_etf_radar_cycle(rows: list[dict], store, *, now: datetime | None = None,
     performs no acquisition; it only reads the outcome of one that already
     happened, same as every other lookup here.
 
+    ``trading_calendar`` is an already-loaded (schedules, exceptions) snapshot
+    that a caller evaluating many ETFs one at a time reuses; ``()`` means "known
+    unavailable" (fail closed) and None means "load it once here".
+
     Every row in `rows` ends up in exactly one `candidates` entry; `ranked`
     is the EVALUATED subset ordered by score (ties broken by instrument id
     for reproducibility), truncated to `top_n` when given.
@@ -262,12 +287,13 @@ def run_etf_radar_cycle(rows: list[dict], store, *, now: datetime | None = None,
     now = now or datetime.now(timezone.utc)
     cycle_id = cycle_id or uuid4()
     decisions = admit_etf_candidates(rows, store)
+    calendar = trading_calendar if trading_calendar is not None else _trading_calendar(store) or ()  # () = unavailable: volume stays provisional, never assumed complete
     candidates: list[EtfCycleCandidateResult] = []
     for decision in decisions:
         if decision.outcome == EtfAdmissionOutcome.ADMITTED:
             failure_reason = (historical_acquisition_failures or {}).get(decision.global_instrument_id)
             candidates.append(evaluate_admitted_etf(decision, store, now=now, profile_lookup=profile_lookup,
-                historical_failure_reason=failure_reason))
+                historical_failure_reason=failure_reason, trading_calendar=calendar))
         else:
             disposition = _ADMISSION_TO_DISPOSITION[decision.outcome]
             candidates.append(EtfCycleCandidateResult(decision.global_instrument_id, decision.symbol,
@@ -440,7 +466,7 @@ async def _ensure_etf_historical_coverage(repository, rows, *, jobs, identity_he
     return failures
 
 
-def _enrich_bounded_candidates_with_screening_evidence(payload, store, *, now):
+def _enrich_bounded_candidates_with_screening_evidence(payload, store, *, now, trading_calendar=None):
     """Attach the SAME fund-quality/entry-evidence fields the full ETF
     universe cycle already publishes (app.etf_full_universe) to every
     bounded-cycle candidate that has a resolved canonical instrument id --
@@ -471,7 +497,8 @@ def _enrich_bounded_candidates_with_screening_evidence(payload, store, *, now):
         navs = store.etf_navs(key)
         if navs:
             selected['NAV'] = navs[0]
-        candidate.update(screening_evidence(store, key, selected, candidate, now=now))
+        candidate.update(screening_evidence(store, key, selected, candidate, now=now,
+                                            trading_calendar=trading_calendar))
         enrich_candidate(candidate, now=now)
     by_id = {item.get('global_instrument_id'): item for item in payload.get('candidates', ())}
     payload['ranked'] = [{**by_id.get(item.get('global_instrument_id'), item), 'rank': item['rank']}
@@ -541,11 +568,13 @@ async def run_etf_radar_cycle_async(repository, portfolio_orchestrator, *, top_n
         with repository._persistence_worker_lock:
             if verify_canonical_candidates and etf_preflight(repository.persistence, rows)['status'] != 'READY':
                 raise ValueError('ETF_MANDATORY_EVIDENCE_NOT_READY')
+            calendar = _trading_calendar(repository.persistence) or ()
             result = run_etf_radar_cycle(rows, repository.persistence, cycle_id=cycle_id,
                 correlation_id=correlation_id, top_n=top_n,
-                historical_acquisition_failures=historical_acquisition_failures)
+                historical_acquisition_failures=historical_acquisition_failures, trading_calendar=calendar)
             payload = etf_cycle_result_to_dict(result)
-            _enrich_bounded_candidates_with_screening_evidence(payload, repository.persistence, now=result.as_of)
+            _enrich_bounded_candidates_with_screening_evidence(payload, repository.persistence, now=result.as_of,
+                                                               trading_calendar=calendar)
             repository.persistence.save_etf_radar_cycle(result.cycle_id, result.radar_version, result.correlation_id,
                 result.as_of, payload, **({'fence': (checkpoint.cycle_id, checkpoint.owner_id)} if checkpoint else {}))
         return {'cycle_id': str(result.cycle_id), 'universe_count': len(rows)}

@@ -183,9 +183,10 @@ class TestRiskGates:
         assert missing_gate.category == EtfRiskGateCategory.INSUFFICIENT_DATA
 
     def test_extreme_illiquidity_detected_from_fresh_volume(self):
-        volume = EtfFact(instrument_id=ID, metric=EtfMetric.TRADING_VOLUME, value=Decimal("500"), unit="shares",
-            as_of_date=NOW.date(), provenance=provenance(provider="YAHOO_FINANCE", authority=EtfAuthority.SECONDARY))
-        data = _base_input(trading_volume_fact=volume)
+        # Only verified completed-session volume may trigger the gate (P2 policy); see
+        # test_etf_liquidity_session_policy.py for the provisional/conflicting/legacy counterparts.
+        from etf_liquidity_helpers import engine_input, session_volume
+        data = engine_input(session_volume(500))
         gates = evaluate_etf_risk_gates(data, score_etf(data))
         gate = next(g for g in gates if g.gate_id == "EXTREME_ILLIQUIDITY")
         assert gate.triggered is True
@@ -224,9 +225,8 @@ class TestRecommendationDerivation:
         assert derive_etf_recommendation(result, gates) == EtfRecommendation.INSUFFICIENT_DATA
 
     def test_extreme_illiquidity_forces_avoid_even_with_decent_score(self):
-        volume = EtfFact(instrument_id=ID, metric=EtfMetric.TRADING_VOLUME, value=Decimal("1"), unit="shares",
-            as_of_date=NOW.date(), provenance=provenance(provider="YAHOO_FINANCE", authority=EtfAuthority.SECONDARY))
-        data = _base_input(trading_volume_fact=volume)
+        from etf_liquidity_helpers import engine_input, session_volume
+        data = engine_input(session_volume(1))
         result = score_etf(data)
         gates = evaluate_etf_risk_gates(data, result)
         assert derive_etf_recommendation(result, gates) == EtfRecommendation.AVOID

@@ -184,6 +184,10 @@ def test_entry_conditions_consistent_no_price_targets():
     row['research_readiness'] = {'observed': True, 'summary': {'ready_for_analysis': True}}
     row['entry_inputs'] = dict(current=True, verified=True, premium_percent='0.2', momentum_percent='1', return_1m_percent='3', spread_percent='0.2', volume=10000)
     enrich_candidate(row, now=NOW)
+    # P2: self-declared inputs are not enough without completed-session volume evidence.
+    assert row['entry_assessment']['classification'] == 'INSUFFICIENT_EVIDENCE'
+    row['liquidity_evidence'] = {'policy': 'ETF_LIQUIDITY_P2_V1', 'hold_reason': None, 'volume_session': {'state': 'COMPLETE'}}
+    enrich_candidate(row, now=NOW)
     assert row['entry_assessment']['classification'] == 'FAVORABLE_ENTRY_ZONE'
     row['entry_inputs']['return_1m_percent'] = '11'
     enrich_candidate(row, now=NOW)
@@ -223,8 +227,9 @@ async def test_full_cycle_publishes_only_qualifying_top_ten_from_persisted_evide
         if request.url.path.endswith('.csv'):
             return httpx.Response(200, text=csv)
         if 'marketWatchApi' in request.url.path:
-            return httpx.Response(200, json={'data': {'timestamp': NOW.strftime('%d-%b-%Y %H:%M:%S'),
-                'navDate': NOW.strftime('%d-%b-%Y'), 'data': [dict(symbol=r['primarySymbol'], series='EQ',
+            # exchange post-close final stamp (16:00:00 IST, Closed): verified completed-session volume (P2 policy)
+            return httpx.Response(200, json={'data': {'timestamp': NOW.strftime('%d-%b-%Y') + ' 16:00:00',
+                'marketStatus': {'marketStatus': 'Closed'}, 'navDate': NOW.strftime('%d-%b-%Y'), 'data': [dict(symbol=r['primarySymbol'], series='EQ',
                     identifier=r['primarySymbol']+'EQN', lastPrice=100, totalTradedVolume=500000, nav=100,
                     assets='Descriptive fund name', mainCatagory='EQUITY', subCatagory='Nifty 50') for r in rows]}})
         row = next(r for r in rows if r['primarySymbol'] == request.url.params['symbol'])

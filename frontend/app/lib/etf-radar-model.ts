@@ -41,7 +41,34 @@ export type EtfEntryAssessment = {
   methodology: string;
   [key: string]: unknown;
 };
+export type EtfLiquidityEvidence = {
+  policy: string;
+  volume_session: {
+    state: "COMPLETE" | "PROVISIONAL" | "CONFLICT";
+    reason: string;
+    session_date: string | null;
+    source_timestamp: string | null;
+    market_status: string | null;
+  } | null;
+  provisional_volume_excluded: boolean;
+  authoritative_recommendation: string | null;
+  provisional_inclusive_sensitivity: string | null;
+  final_recommendation: string | null;
+  hold_reason: string | null;
+};
+/** The only liquidity policy whose evidence the UI accepts as verified. Absent on cycles published before P2. */
+export const ETF_POLICY_VERSION = "ETF_LIQUIDITY_P2_V1";
+/** A backend exit-rule outcome. No ETF exit rule is published today, so this is absent on every real cycle. */
+export type EtfExitSignal = {
+  rule_id: string;
+  rule_version: string;
+  triggered: boolean;
+  evidence_status: string | null;
+  evidence_date: string | null;
+  rationale: string | null;
+};
 export type EtfCandidate = {
+  exit_signal?: EtfExitSignal | null;
   global_instrument_id: string | null;
   symbol: string | null;
   disposition: string;
@@ -57,6 +84,8 @@ export type EtfCandidate = {
   benchmark?: string;
   isin?: string;
   missing_data?: string[];
+  /** Absent on cycles published before the P2 intraday-liquidity policy; never inferred. */
+  liquidity_evidence?: EtfLiquidityEvidence | null;
   limitations?: string[];
   source_references?: Array<{
     metric: string;
@@ -111,6 +140,8 @@ export type EtfCycleResult = {
   scope?: string;
   coverage?: Record<string, number>;
   radar_version: string;
+  /** Null on historical cycles that predate the P2 policy; never inferred. */
+  policy_version?: string | null;
   cycle_id: string;
   correlation_id: string | null;
   as_of: string;
@@ -145,6 +176,50 @@ export const finite = (v: unknown): number | null =>
   typeof v === "number" && Number.isFinite(v) ? v : null;
 const strings = (v: unknown): string[] =>
   Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+const SESSION_STATES = ["COMPLETE", "PROVISIONAL", "CONFLICT"] as const;
+/** Validates the persisted P2 diagnostics; anything malformed or absent (legacy cycles) is null, never defaulted to COMPLETE. */
+export function liquidityEvidence(value: unknown): EtfLiquidityEvidence | null {
+  if (!obj(value)) return null;
+  const session = obj(value.volume_session) ? value.volume_session : null;
+  const state = session
+    ? SESSION_STATES.find((s) => s === session.state)
+    : undefined;
+  return {
+    policy: text(value.policy) ?? "",
+    volume_session:
+      session && state
+        ? {
+            state,
+            reason: text(session.reason) ?? "",
+            session_date: text(session.session_date),
+            source_timestamp: text(session.source_timestamp),
+            market_status: text(session.market_status),
+          }
+        : null,
+    provisional_volume_excluded: value.provisional_volume_excluded === true,
+    authoritative_recommendation: text(value.authoritative_recommendation),
+    provisional_inclusive_sensitivity: text(
+      value.provisional_inclusive_sensitivity,
+    ),
+    final_recommendation: text(value.final_recommendation),
+    hold_reason: text(value.hold_reason),
+  };
+}
+
+/** Fails closed: a partial or malformed exit signal is dropped, never defaulted to triggered. */
+export function exitSignal(value: unknown): EtfExitSignal | null {
+  if (!obj(value) || !text(value.rule_id) || !text(value.rule_version))
+    return null;
+  return {
+    rule_id: String(value.rule_id),
+    rule_version: String(value.rule_version),
+    triggered: value.triggered === true,
+    evidence_status: text(value.evidence_status),
+    evidence_date: text(value.evidence_date),
+    rationale: text(value.rationale),
+  };
+}
+
 export function normalizeEtfCandidate(raw: unknown): EtfCandidate {
   if (
     !obj(raw) ||
@@ -268,6 +343,8 @@ export function normalizeEtfCandidate(raw: unknown): EtfCandidate {
       ),
     contract_issues: issues,
     missing_data: strings(raw.missing_data),
+    liquidity_evidence: liquidityEvidence(raw.liquidity_evidence),
+    exit_signal: exitSignal(raw.exit_signal),
     limitations: strings(raw.limitations),
     positive_signals: strings(raw.positive_signals),
     negative_signals: strings(raw.negative_signals),
@@ -401,6 +478,7 @@ export function normalizeEtfCycle(raw: unknown): EtfCycleResult {
     cycle_id: String(raw.cycle_id),
     as_of: String(raw.as_of),
     radar_version: text(raw.radar_version) ?? "Unavailable",
+    policy_version: text(raw.policy_version),
     correlation_id: text(raw.correlation_id),
     scope: text(raw.scope) ?? undefined,
     universe_count: finite(raw.universe_count) ?? undefined,
@@ -488,6 +566,20 @@ export function entryLabel(c: EtfCandidate): string {
         ? "Extended — avoid chasing"
         : "Entry evidence incomplete";
 }
+/** Completed-session volume proven under the current policy. Legacy, provisional, conflicting or held evidence is not. */
+export function completedLiquidity(c: EtfCandidate): boolean {
+  const evidence = c.liquidity_evidence;
+  return (
+    evidence?.policy === ETF_POLICY_VERSION &&
+    evidence.volume_session?.state === "COMPLETE" &&
+    evidence.hold_reason == null
+  );
+}
+/** The aligned price, completed-session volume, spread and NAV check. Distinct from analysis and fund-evidence readiness. */
+export const entrySessionVerified = (c: EtfCandidate): boolean =>
+  c.entry_inputs?.verified === true &&
+  c.entry_inputs.current === true &&
+  completedLiquidity(c);
 export function verifiedEntry(c: EtfCandidate): boolean {
   const summary = c.research_readiness?.summary;
   return (
@@ -498,8 +590,7 @@ export function verifiedEntry(c: EtfCandidate): boolean {
     c.research_readiness.status === "READY" &&
     obj(summary) &&
     summary.ready_for_analysis === true &&
-    c.entry_inputs?.verified === true &&
-    c.entry_inputs.current === true &&
+    entrySessionVerified(c) &&
     completeFundEvidence(c)
   );
 }

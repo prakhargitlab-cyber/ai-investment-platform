@@ -19,7 +19,8 @@ from app.etf_evidence import EtfAuthority, EtfProvenance
 from app.global_opportunity_cycle import UniverseUnavailableError
 from app.etf_ingestion import ingest_quotes
 from app.etf_history import acquire_etf_history
-from app.etf_opportunity_cycle import run_etf_radar_cycle, etf_cycle_result_to_dict
+from app.etf_opportunity_cycle import run_etf_radar_cycle, etf_cycle_result_to_dict, _trading_calendar
+from app.etf_rule_engine import LIQUIDITY_POLICY_VERSION
 from app.etf_screening import screening_evidence, enrich_candidate, research_overview, recommendation_evidence_gaps
 from app.nse_historical_daily import verified_identity
 from app.portfolio_orchestration import _trusted_nse_provider_mapping
@@ -384,7 +385,7 @@ def _history_recount_clock(call_start):
 
 
 async def _ensure_etf_history(repository, row, *, now, checkpoint, provider=None, before_request=None,
-                              assess_only=False):
+                              assess_only=False, trading_calendar=None):
     """Idempotent, incremental ETF history acquisition.
 
     Reuse completed sessions and fetch only missing ranges. The longest
@@ -399,6 +400,8 @@ async def _ensure_etf_history(repository, row, *, now, checkpoint, provider=None
 
     def existing_history():
         store = repository.persistence
+        if trading_calendar:  # the cycle's read-only snapshot; without one, load as before
+            return store.load_daily_market_bars({key}), *map(list, trading_calendar)
         return (store.load_daily_market_bars({key}), store.load_market_schedules({'NSE', 'XNSE'}),
                 store.load_market_calendar_exceptions({'NSE', 'XNSE'}))
 
@@ -599,6 +602,10 @@ async def run_full_etf_cycle(repository, orchestrator, *, checkpoint, cycle_id, 
                 document_acquirer=document_acquirer)
     transport = BudgetClient(client, checkpoint, selection, sleep=sleep)
 
+    async def load_calendar():
+        # () = known unavailable: every consumer fails closed. Never persisted, so recovery reloads current rows.
+        return await repository._run_blocking_persistence(lambda: _trading_calendar(repository.persistence)) or ()
+
     async def body():
         frozen_universe = 'universe' in selection
         await record_etf_phase(checkpoint, selection, 'UNIVERSE_DISCOVERY', total=1,
@@ -651,6 +658,8 @@ async def run_full_etf_cycle(repository, orchestrator, *, checkpoint, cycle_id, 
         # Frozen official membership on recovery; next cycle discovers a new snapshot.
         transport.cache[(NSE_ETF_LIST_URL, 'null')] = httpx.Response(200, text=selection['official_csv'],
             request=httpx.Request('GET', NSE_ETF_LIST_URL))
+        # One consistent calendar snapshot for this invocation instead of one load per ETF and phase.
+        calendar = await load_calendar()
         outcomes = []
         for offset in range(0, len(selection['universe']), 5):
             batch = selection['universe'][offset:offset+5]
@@ -681,7 +690,8 @@ async def run_full_etf_cycle(repository, orchestrator, *, checkpoint, cycle_id, 
                           'acquisition': acquired.get(key), 'outcome': 'REJECTED' if item['identity_status'] == 'CANONICAL_IDENTITY_CONFLICT' else 'UNAVAILABLE'}
                 if row:
                     def evaluate():
-                        result = run_etf_radar_cycle([row], repository.persistence, now=now(), top_n=None)
+                        result = run_etf_radar_cycle([row], repository.persistence, now=now(), top_n=None,
+                                                     trading_calendar=calendar)
                         return etf_cycle_result_to_dict(result)['candidates'][0]
                     record['analysis'] = await repository._run_blocking_persistence(evaluate)
                     record['outcome'] = ('VERIFIED' if acquired.get(key, {}).get('status') == 'READY' else
@@ -722,7 +732,7 @@ async def run_full_etf_cycle(repository, orchestrator, *, checkpoint, cycle_id, 
                     # A persisted COMPLETE is never authoritative: recompute coverage from stored bars (no provider
                     # request) and demote the in-memory restored outcome when it no longer certifies.
                     fresh = await _ensure_etf_history(repository, item['canonical'], now=now(), checkpoint=checkpoint,
-                                                      assess_only=True)
+                                                      assess_only=True, trading_calendar=calendar)
                     if fresh['status'] in ('SUCCESS_WITH_DATA', 'SUCCESS_EMPTY') or not _history_certified(fresh):
                         # replace, never merge: stale COMPLETE fields must not survive the recomputation
                         previous['payload'] = {**fresh, 'revalidated': True}
@@ -741,7 +751,7 @@ async def run_full_etf_cycle(repository, orchestrator, *, checkpoint, cycle_id, 
                 events=[(item['isin'], 'IN_PROGRESS')], current_instrument_id=str(item['canonical']['globalInstrumentId']))
             if history_acquirer is None:
                 history_result = await _ensure_etf_history(repository, item['canonical'], now=now(),
-                    checkpoint=checkpoint, before_request=functools.partial(transport.reserve_request, 'YAHOO_HISTORY_WINDOW'))
+                    checkpoint=checkpoint, trading_calendar=calendar, before_request=functools.partial(transport.reserve_request, 'YAHOO_HISTORY_WINDOW'))
             else:
                 history_result = await history_acquirer(repository, item['canonical'], now=now(), checkpoint=checkpoint)
             history_state = (CandidateState.COMPLETED if history_result['status'] in
@@ -849,6 +859,9 @@ async def run_full_etf_cycle(repository, orchestrator, *, checkpoint, cycle_id, 
         # publication gate below, which no longer fails the entire 355-ETF
         # cycle over one bad instrument).
         outcome_by_isin = {o['isin']: o.get('outcome') for o in outcomes}
+        # Resolved once, before the pass that is published, so all candidates are judged alike; a calendar that was
+        # unreadable at the start gets exactly one more attempt.
+        calendar = calendar or await load_calendar()
         candidates, profiles = [], {}
         # Scores are re-evaluated from current evidence after resume, so these
         # diagnostics restart with this pass rather than reusing stale scores.
@@ -875,7 +888,8 @@ async def run_full_etf_cycle(repository, orchestrator, *, checkpoint, cycle_id, 
             if row:
                 def evaluate():
                     moment = now()
-                    result = run_etf_radar_cycle([row], repository.persistence, now=moment, top_n=None)
+                    result = run_etf_radar_cycle([row], repository.persistence, now=moment, top_n=None,
+                                                 trading_calendar=calendar)
                     candidate = etf_cycle_result_to_dict(result)['candidates'][0]
                     key = UUID(row['globalInstrumentId'])
                     selected = {}
@@ -892,7 +906,8 @@ async def run_full_etf_cycle(repository, orchestrator, *, checkpoint, cycle_id, 
                     # Wire the existing (previously dead) fund-quality/entry
                     # evidence builders into the actual published cycle so
                     # derived metrics, history and entry evidence reach the UI.
-                    candidate.update(screening_evidence(repository.persistence, key, selected, candidate, now=moment))
+                    candidate.update(screening_evidence(repository.persistence, key, selected, candidate, now=moment,
+                                                        trading_calendar=calendar))
                     enrich_candidate(candidate, now=moment)
                     return candidate, official_peer_profile(item, selected.get('MARKET_PRICE'))
                 candidate, profile = await repository._run_blocking_persistence(evaluate)
@@ -951,6 +966,7 @@ async def run_full_etf_cycle(repository, orchestrator, *, checkpoint, cycle_id, 
             'unavailable': sum(o['outcome'] == 'UNAVAILABLE' for o in outcomes),
             'ranked': len(ranked), 'shortlisted': len(ranked)}
         payload = {'cycle_id': str(cycle_id), 'radar_version': 'ETF_RADAR_V1', 'scope': selection['scope'],
+            'policy_version': LIQUIDITY_POLICY_VERSION,
             'as_of': now().isoformat(), 'correlation_id': correlation_id, 'universe_count': len(outcomes),
             'coverage': counts, 'outcomes': outcomes, 'candidates': candidates, 'ranked': ranked,
             'top_opportunities': top_opportunities,

@@ -12,7 +12,7 @@ from app.etf_evidence import EtfFact, EtfListing, EtfMetric
 from app.etf_readiness import evaluate_etf_readiness
 from app.etf_screening import (enrich_candidate, readiness_payload, recommendation_evidence_gaps,
                                screening_evidence)
-from app.etf_rule_engine import score_etf
+from app.etf_rule_engine import assess_etf, score_etf
 from test_etf_rule_engine import TestScoreEtfFullEvidence as _EvidenceFixture, ID, NOW, _flat_history, provenance
 
 
@@ -27,6 +27,16 @@ def evidence_fixture():
     full = replace(full, aum_fact=facts[-2], tracking_difference_fact=facts[-1])
     for fact in facts[:3]:
         fact.provenance = provenance(source_metadata={'exchange': 'NSE', 'isin': 'IN0000000009'})
+    # P2 policy: only verified completed-session volume may score liquidity. The synthetic session date
+    # (2026-09-27) is a Sunday, so a declared SPECIAL_SESSION with an exchange-style final 16:00 IST stamp is used.
+    for fact in facts[:3]:  # one market-watch session envelope is shared by price, volume and spread
+        fact.provenance = provenance(source_metadata={
+            'exchange': 'NSE', 'isin': 'IN0000000009', 'timestamp_basis': 'NSE_MARKET_SESSION_IST',
+            'session': {'timestamp': '27-Sep-2026 16:00:00', 'marketStatus': {'marketStatus': 'Closed'}}})
+    from datetime import time
+    from app.market_sessions import MarketCalendarException
+    from etf_liquidity_helpers import SCHEDULES
+    full = replace(full, trading_calendar=(SCHEDULES, [MarketCalendarException('NSE', NOW.date(), 'SPECIAL_SESSION', time(9, 15), time(15, 30))]))
     selected = {str(f.metric): f for f in facts}
     selected['NAV'] = full.nav
     store = SimpleNamespace(
@@ -42,13 +52,14 @@ def candidate_for(store, full):
     statuses, summary = evaluate_etf_readiness(store, ID, now=NOW)
     return {'global_instrument_id': str(ID), 'symbol': 'SYNTHETICETF', 'disposition': 'EVALUATED',
             'reason': 'EVALUATED', 'rank': 1, 'recommendation': 'STRONG_OPPORTUNITY', 'risk_gates': [],
+            'liquidity_evidence': assess_etf(full).liquidity_evidence,
             'research_readiness': readiness_payload(statuses, summary),
             'rule_engine_result': json.loads(json.dumps(asdict(score_etf(full)), default=str))}
 
 
 def present(store, selected, full):
     candidate = candidate_for(store, full)
-    candidate.update(screening_evidence(store, ID, selected, candidate, now=NOW))
+    candidate.update(screening_evidence(store, ID, selected, candidate, now=NOW, trading_calendar=full.trading_calendar))
     enrich_candidate(candidate, now=NOW)
     return candidate
 

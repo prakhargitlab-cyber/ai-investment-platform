@@ -6,6 +6,7 @@ import {
   candidateId,
   completeFundEvidence,
   entryLabel,
+  entrySessionVerified,
   finite,
   humanize,
   METRICS,
@@ -26,6 +27,7 @@ import {
 } from "./radar-progress";
 import { Card, EmptyState, Skeleton } from "./ui";
 import { EtfOpportunityTable } from "./etf-opportunity-table";
+import { EtfShortlists } from "./etf-shortlists";
 import { EtfPriceHistory } from "./etf-price-history";
 import { RadarBusinessReadinessPanel, useRadarBusinessReadiness } from "./radar-business-readiness";
 export type {
@@ -254,6 +256,22 @@ export function EtfRadarCard({ item: raw }: { item: EtfCandidate }) {
         {item.missing_data?.length ? (
           <p>Missing data: {item.missing_data.join(", ")}</p>
         ) : null}
+        {item.liquidity_evidence?.volume_session &&
+        item.liquidity_evidence.volume_session.state !== "COMPLETE" ? (
+          <p className="etf-liquidity-evidence">
+            Liquidity evidence is{" "}
+            {item.liquidity_evidence.volume_session.state === "CONFLICT"
+              ? "contradictory"
+              : "provisional"}{" "}
+            ({item.liquidity_evidence.volume_session.reason}): trading volume
+            is not a verified completed-session figure, so it is excluded from
+            the liquidity score and the 1,000-unit gate.
+            {item.liquidity_evidence.hold_reason
+              ? " A favorable classification is withheld until completed-session liquidity is verified."
+              : ""}{" "}
+            This is research-analysis evidence only, not an entry signal.
+          </p>
+        ) : null}
         {item.limitations?.length ? (
           <ul>
             {item.limitations.map((t, i) => (
@@ -352,8 +370,7 @@ function ReadinessEvidence({ item }: { item: EtfCandidate }) {
         <div>
           <dt>Verified entry (aligned price, volume, spread, NAV)</dt>
           <dd>
-            {item.entry_inputs?.verified === true &&
-            item.entry_inputs.current === true
+            {entrySessionVerified(item)
               ? "Recorded as verified"
               : "Not verified"}
           </dd>
@@ -685,6 +702,7 @@ export function EtfRadarContent({
           {data.universe_count} universe records are available.
         </p>
       ) : null}
+      <EtfShortlists data={data} onAnalyze={analyze} />
       <div
         className="radar-section-tabs"
         role="tablist"

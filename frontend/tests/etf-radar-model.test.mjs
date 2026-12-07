@@ -253,6 +253,11 @@ test("verified entry requires new readiness, aligned session gate and five unit-
       summary: { ready_for_analysis: true },
     },
     entry_inputs: { verified: true, current: true },
+    liquidity_evidence: {
+      policy: m.ETF_POLICY_VERSION,
+      volume_session: { state: "COMPLETE", reason: "COMPLETED_SESSION_VERIFIED" },
+      hold_reason: null,
+    },
     actionable_recommendation: {
       status: "FAVORABLE_ENTRY_ZONE",
       is_actionable: true,
@@ -275,6 +280,19 @@ test("verified entry requires new readiness, aligned session gate and five unit-
     false,
   );
   assert.equal(m.verifiedEntry({ ...good, screening_metrics: {} }), false);
+  // completed-session liquidity is mandatory: absent (legacy), provisional, conflicting, held or other-policy evidence fails
+  for (const change of [
+    null,
+    { ...good.liquidity_evidence, volume_session: null },
+    { ...good.liquidity_evidence, volume_session: { state: "PROVISIONAL" } },
+    { ...good.liquidity_evidence, volume_session: { state: "CONFLICT" } },
+    { ...good.liquidity_evidence, hold_reason: "LIQUIDITY_EVIDENCE_UNVERIFIED" },
+    { ...good.liquidity_evidence, policy: "OTHER" },
+  ]) {
+    const row = { ...good, liquidity_evidence: change };
+    assert.equal(m.verifiedEntry(row), false);
+    assert.equal(m.entryLabel(row), "Entry evidence incomplete");
+  }
 });
 
 test("AVOID without complete fund evidence is labelled preliminary, not as a conclusion", () => {
@@ -304,4 +322,27 @@ test("analysisReady separates assessment recorded from analysis-ready", () => {
   };
   assert.equal(m.analysisReady(ready), true);
   assert.equal(m.verifiedEntry(ready), false); // analysis-ready is not a verified entry
+});
+
+test("P2 liquidity evidence is preserved, validated and never defaulted to completed-session", () => {
+  const base = { symbol: "PROV", disposition: "EVALUATED", recommendation: "INSUFFICIENT_DATA", reason: "EVALUATED" };
+  const evidence = {
+    policy: "ETF_LIQUIDITY_P2_V1",
+    volume_session: { state: "PROVISIONAL", reason: "MARKET_NOT_CLOSED", session_date: "2026-12-07",
+      source_timestamp: "07-Dec-2026 10:39:37", market_status: "Open" },
+    provisional_volume_excluded: true, authoritative_recommendation: "OPPORTUNITY",
+    provisional_inclusive_sensitivity: "STRONG_OPPORTUNITY", final_recommendation: "INSUFFICIENT_DATA",
+    hold_reason: "LIQUIDITY_EVIDENCE_UNVERIFIED",
+  };
+  const read = (extra) => m.normalizeEtfCycle(cycle([candidate({ ...base, ...extra })])).candidates[0];
+  const kept = read({ liquidity_evidence: evidence, missing_data: ["LIQUIDITY", "LIQUIDITY_EVIDENCE_UNVERIFIED"] });
+  assert.equal(kept.liquidity_evidence.volume_session.state, "PROVISIONAL");
+  assert.equal(kept.liquidity_evidence.hold_reason, "LIQUIDITY_EVIDENCE_UNVERIFIED");
+  assert.deepEqual(kept.missing_data, ["LIQUIDITY", "LIQUIDITY_EVIDENCE_UNVERIFIED"]);
+  // legacy cycles (published before P2) carry no diagnostics: stay null rather than being read as completed-session evidence
+  assert.equal(read({}).liquidity_evidence, null);
+  // malformed state is rejected, not coerced
+  const bad = read({ liquidity_evidence: { ...evidence, volume_session: { ...evidence.volume_session, state: "COMPLETE_ISH" } } });
+  assert.equal(bad.liquidity_evidence.volume_session, null);
+  assert.equal(read({ liquidity_evidence: "COMPLETE" }).liquidity_evidence, null);
 });

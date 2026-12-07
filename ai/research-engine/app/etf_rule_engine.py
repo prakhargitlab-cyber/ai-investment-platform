@@ -22,6 +22,7 @@ from decimal import Decimal
 from enum import StrEnum
 from typing import Mapping, Sequence
 
+from app.etf_liquidity_session import VolumeSessionAssessment, assess_volume_session
 from app.etf_evidence import EtfAuthority, EtfFact, EtfHoldingsSnapshot, EtfMetric, EtfNavObservation, etf_freshness
 from app.etf_metrics import EtfDeterministicMetrics, EtfMetricId
 from app.etf_readiness import EtfReadinessStatus, EtfReadinessSummary, EtfRequirementStatus
@@ -138,6 +139,8 @@ class EtfRuleEngineInput:
     expense_ratio_fact: EtfFact | None = None
     aum_fact: EtfFact | None = None
     holdings: EtfHoldingsSnapshot | None = None
+    # (schedules, exceptions) for the official NSE session calendar; without it volume stays provisional.
+    trading_calendar: object | None = None
     now: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
 
@@ -217,14 +220,41 @@ def _fresh_fact(fact: EtfFact | None, metric: EtfMetric, *, now: datetime) -> Et
     return None
 
 
-def _score_liquidity(data: EtfRuleEngineInput) -> EtfFactorScoreResult:
+LIQUIDITY_VOLUME_SESSION_INCOMPLETE = "LIQUIDITY_VOLUME_SESSION_INCOMPLETE"
+LIQUIDITY_VOLUME_SESSION_CONFLICT = "LIQUIDITY_VOLUME_SESSION_CONFLICT"
+LIQUIDITY_EVIDENCE_UNVERIFIED = "LIQUIDITY_EVIDENCE_UNVERIFIED"
+LIQUIDITY_POLICY_VERSION = "ETF_LIQUIDITY_P2_V1"
+
+
+def _fresh_volume(data: EtfRuleEngineInput) -> tuple[EtfFact | None, VolumeSessionAssessment | None]:
+    """The fresh volume fact and its completed-session assessment (None, None when absent or stale)."""
+    fact = _fresh_fact(data.trading_volume_fact, EtfMetric.TRADING_VOLUME, now=data.now)
+    if fact is None:
+        return None, None
+    return fact, assess_volume_session(fact, data.trading_calendar)
+
+
+def _verified_volume(data: EtfRuleEngineInput) -> EtfFact | None:
+    """Fresh volume that is provably the final figure of a completed exchange session; otherwise None."""
+    fact, assessment = _fresh_volume(data)
+    return fact if assessment is not None and assessment.verified else None
+
+
+def _score_liquidity(data: EtfRuleEngineInput, *, include_provisional: bool = False) -> EtfFactorScoreResult:
     weight = ETF_RULE_ENGINE_FACTOR_WEIGHTS[EtfRuleEngineFactor.LIQUIDITY]
-    volume_fact = _fresh_fact(data.trading_volume_fact, EtfMetric.TRADING_VOLUME, now=data.now)
+    volume_fact, session = _fresh_volume(data)
+    excluded_reason = None
+    if volume_fact is not None and not session.verified and not include_provisional:
+        # Provisional intraday volume is a lower bound, never completed-session evidence: excluded, not zeroed.
+        excluded_reason = (LIQUIDITY_VOLUME_SESSION_CONFLICT if session.state.value == "CONFLICT"
+                           else LIQUIDITY_VOLUME_SESSION_INCOMPLETE)
+        volume_fact = None
     spread_fact = _fresh_fact(data.bid_ask_spread_fact, EtfMetric.BID_ASK_SPREAD, now=data.now)
     if volume_fact is None and spread_fact is None:
         return EtfFactorScoreResult(factor=EtfRuleEngineFactor.LIQUIDITY, weight=weight,
             status=EtfFactorStatus.UNAVAILABLE, raw_metric=None, normalized_score=None, weighted_contribution=None,
-            freshness=None, source_provenance=None, confidence=None, reason="NO_FRESH_LIQUIDITY_EVIDENCE")
+            freshness=None, source_provenance=None, confidence=None,
+            reason=excluded_reason or "NO_FRESH_LIQUIDITY_EVIDENCE")
     components = []
     if volume_fact is not None:
         components.append(_piecewise(float(volume_fact.value), [(0.0, 0.0), (10000.0, 60.0), (500000.0, 100.0)]))
@@ -236,7 +266,7 @@ def _score_liquidity(data: EtfRuleEngineInput) -> EtfFactorScoreResult:
         raw_metric=f"VOLUME={getattr(volume_fact, 'value', None)},SPREAD={getattr(spread_fact, 'value', None)}",
         normalized_score=score, weighted_contribution=score * weight / 100,
         freshness=primary.as_of_date.isoformat() if primary.as_of_date else None,
-        source_provenance=primary.provenance.provider, confidence=len(components) / 2)
+        source_provenance=primary.provenance.provider, confidence=len(components) / 2, reason=excluded_reason)
 
 
 def _score_tracking_quality(data: EtfRuleEngineInput) -> EtfFactorScoreResult:
@@ -358,13 +388,15 @@ def _current_metrics(data):
     return data.metrics
 
 
-def score_etf(data: EtfRuleEngineInput) -> EtfRuleEngineResult:
+def score_etf(data: EtfRuleEngineInput, *, include_provisional_volume: bool = False) -> EtfRuleEngineResult:
+    """``include_provisional_volume`` exists ONLY for the P2 sensitivity comparison; the authoritative
+    score always excludes volume that is not verified completed-session evidence."""
     data = replace(data, metrics=_current_metrics(data))
     """Pure, deterministic ETF scoring. No I/O, no LLM, no randomness."""
     factor_results = [
         _score_performance_momentum(data.metrics),
         _score_risk(data.metrics),
-        _score_liquidity(data),
+        _score_liquidity(data, include_provisional=include_provisional_volume),
         _score_tracking_quality(data),
         _score_cost(data),
         _score_nav_premium_discount(data),
@@ -408,11 +440,18 @@ def evaluate_etf_risk_gates(data: EtfRuleEngineInput, result: EtfRuleEngineResul
     gates.append(EtfRiskGate(gate_id="INSUFFICIENT_PRICE_HISTORY", category=EtfRiskGateCategory.INSUFFICIENT_DATA,
         severity=EtfRiskGateSeverity.WARNING, triggered=insufficient_history,
         reason="Fewer than one month of usable daily closes; return-based scoring is degraded."))
-    volume_fact = _fresh_fact(data.trading_volume_fact, EtfMetric.TRADING_VOLUME, now=data.now)
+    volume_fact = _verified_volume(data)
     extreme_illiquidity = volume_fact is not None and volume_fact.value < Decimal(1000)
     gates.append(EtfRiskGate(gate_id="EXTREME_ILLIQUIDITY", category=EtfRiskGateCategory.POOR_CHARACTERISTICS,
         severity=EtfRiskGateSeverity.BLOCKING, triggered=extreme_illiquidity,
-        reason="Fresh trading volume is below the 1,000 shares/session floor."))
+        reason="Verified completed-session trading volume is below the 1,000 shares/session floor."))
+    fresh_volume, session = _fresh_volume(data)
+    provisional = fresh_volume is not None and not session.verified
+    gates.append(EtfRiskGate(gate_id="LIQUIDITY_EVIDENCE_PROVISIONAL", category=EtfRiskGateCategory.INSUFFICIENT_DATA,
+        severity=EtfRiskGateSeverity.WARNING, triggered=provisional,
+        reason=("Trading volume is not verified completed-session evidence (" + session.reason + "); it is excluded "
+                "from the 1,000-unit gate and the authoritative liquidity score.") if provisional
+        else "Trading volume is verified completed-session evidence, or absent."))
     drawdown = data.metrics.get(EtfMetricId.MAX_DRAWDOWN)
     excessive_drawdown = drawdown is not None and not drawdown.insufficient_history and drawdown.value <= Decimal(-50)
     gates.append(EtfRiskGate(gate_id="EXCESSIVE_DRAWDOWN", category=EtfRiskGateCategory.POOR_CHARACTERISTICS,
@@ -473,3 +512,54 @@ def derive_etf_recommendation(result: EtfRuleEngineResult, gates: Sequence[EtfRi
     if score >= 40:
         return EtfRecommendation.WATCH
     return EtfRecommendation.AVOID
+
+
+@dataclass(frozen=True)
+class EtfRuleEngineAssessment:
+    """Authoritative result plus the P2 provisional-liquidity sensitivity outcome."""
+    result: EtfRuleEngineResult
+    gates: tuple[EtfRiskGate, ...]
+    recommendation: EtfRecommendation        # final (after the P2 liquidity policy)
+    liquidity_evidence: dict                 # persisted, JSON-safe diagnostics
+
+
+_FAVORABLE = (EtfRecommendation.OPPORTUNITY, EtfRecommendation.STRONG_OPPORTUNITY)
+
+
+def apply_liquidity_policy(authoritative: EtfRecommendation, sensitivity: EtfRecommendation,
+                           session: VolumeSessionAssessment | None) -> tuple[EtfRecommendation, str | None]:
+    """Amended P2. ``sensitivity`` (provisional volume scored, 1,000 gate not applied) is a sensitivity check
+    only and never a source of verified evidence. Returns (final recommendation, hold reason or None)."""
+    if session is None:
+        # No fresh volume at all: nothing was verified, so a favorable result cannot stand on missing evidence.
+        return (EtfRecommendation.INSUFFICIENT_DATA, LIQUIDITY_EVIDENCE_UNVERIFIED) if authoritative in _FAVORABLE \
+            else (authoritative, None)
+    if session.verified:
+        return authoritative, None
+    insufficient = EtfRecommendation.INSUFFICIENT_DATA
+    if authoritative == insufficient or sensitivity == insufficient:
+        return insufficient, None            # an existing blocking data gate already explains it
+    if authoritative in _FAVORABLE or sensitivity in _FAVORABLE:
+        return insufficient, LIQUIDITY_EVIDENCE_UNVERIFIED
+    if authoritative == sensitivity:
+        return authoritative, None           # AVOID only when both assessments support it
+    return insufficient, LIQUIDITY_EVIDENCE_UNVERIFIED  # AVOID vs WATCH disagreement
+
+
+def assess_etf(data: EtfRuleEngineInput) -> EtfRuleEngineAssessment:
+    result = score_etf(data)
+    gates = evaluate_etf_risk_gates(data, result)
+    authoritative = derive_etf_recommendation(result, gates)
+    fact, session = _fresh_volume(data)
+    sensitivity = authoritative
+    if session is not None and not session.verified:
+        inclusive = score_etf(data, include_provisional_volume=True)
+        sensitivity = derive_etf_recommendation(inclusive, evaluate_etf_risk_gates(data, inclusive))
+    final, hold = apply_liquidity_policy(authoritative, sensitivity, session)
+    evidence = {"policy": LIQUIDITY_POLICY_VERSION,
+                "volume_session": session.to_dict() if session is not None else None,
+                "provisional_volume_excluded": bool(session is not None and not session.verified),
+                "authoritative_recommendation": authoritative.value,
+                "provisional_inclusive_sensitivity": sensitivity.value if session is not None and not session.verified else None,
+                "final_recommendation": final.value, "hold_reason": hold}
+    return EtfRuleEngineAssessment(result=result, gates=tuple(gates), recommendation=final, liquidity_evidence=evidence)

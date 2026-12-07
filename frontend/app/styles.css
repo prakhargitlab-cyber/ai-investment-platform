@@ -2727,6 +2727,34 @@ tbody tr[class*="ownership-"] td {
 }
 
 
+/* ETF shortlists */
+.etf-shortlists { display: grid; gap: 16px; min-width: 0; margin: 16px 0 20px; }
+.etf-shortlists h3, .etf-shortlists h4, .etf-shortlists p { margin: 0; }
+.etf-shortlist-meta { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 0; font-size: 12px; }
+.etf-shortlist-meta div { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.etf-shortlist-meta dt { color: var(--text-muted); }
+.etf-shortlist-meta dd { margin: 0; overflow-wrap: anywhere; }
+.etf-shortlist { display: grid; gap: 12px; min-width: 0; padding: 16px; border: 1px solid var(--line); border-top: 3px solid var(--line-strong); border-radius: var(--radius); background: var(--surface-raised); }
+.etf-shortlist-buy { border-top-color: var(--primary); }
+.etf-shortlist-sell { border-top-color: var(--negative); }
+.etf-shortlist-watch { border-top-color: var(--warning); }
+.etf-shortlist > p { color: var(--text-muted); font-size: 13px; }
+.etf-shortlist-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+.etf-shortlist-heading label { display: flex; align-items: center; gap: 6px; color: var(--text-muted); font-size: 12px; }
+.etf-shortlist-heading select { min-height: 36px; padding: 7px 9px; border: 1px solid var(--line-strong); border-radius: 6px; font: inherit; color: var(--text); background: var(--surface-raised); }
+.etf-shortlist .etf-symbol-button { min-height: 28px; }
+.etf-shortlist-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 290px), 1fr)); gap: 12px; list-style: none; margin: 0; padding: 0; }
+.etf-shortlist-cards > li { display: grid; align-content: start; gap: 10px; min-width: 0; padding: 14px; border: 1px solid var(--line); border-radius: var(--radius); font-size: 13px; overflow-wrap: anywhere; }
+.etf-shortlist-cards dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 0; }
+.etf-shortlist-cards dt { color: var(--text-muted); font-size: 11px; }
+.etf-shortlist-cards dd { margin: 2px 0 0; font-weight: 600; }
+.etf-shortlist-cards .etf-shortlist-wide { grid-column: 1 / -1; }
+.etf-shortlist-cards .etf-shortlist-wide dd { font-weight: 400; }
+@media (max-width: 480px) {
+  .etf-shortlist-cards dl { grid-template-columns: minmax(0, 1fr); }
+}
+
+
 /* Backtesting */
 .backtest-controls { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--space-4); }
 .backtest-controls .field { min-width: 160px; }

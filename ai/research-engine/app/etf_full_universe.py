@@ -26,6 +26,19 @@ from app.portfolio_orchestration import _trusted_nse_provider_mapping
 from app.etf_phase_progress import record_etf_phase
 
 
+LISTING_DATE_SOURCE = 'NSE_OFFICIAL_ETF_LIST_DATEOFLISTING'
+
+
+def _with_official_listing_date(candidate, item):
+    """Canonical row with the official NSE listing date, only when the master has none; provenance is recorded."""
+    listed = getattr(item, 'official_listing_date', None)
+    if candidate.get('listingDate'):
+        return {**candidate, 'listingDateSource': candidate.get('listingDateSource') or 'CANONICAL_MASTER'}
+    if listed is None:
+        return candidate
+    return {**candidate, 'listingDate': listed.isoformat(), 'listingDateSource': LISTING_DATE_SOURCE}
+
+
 def reconcile(listings, canonical):
     """One auditable result per official identity; reject ambiguity, never guess."""
     # Enumeration uses ticker/exchange; point metadata uses primarySymbol/primaryExchange.
@@ -58,7 +71,7 @@ def reconcile(listings, canonical):
                     if (candidate['isin'] == item.isin and candidate['primarySymbol'] == symbol == item.symbol
                             and currency == 'INR' and candidate.get('currency') == 'INR'
                             and candidate['assetType'] == 'ETF'):
-                        row, reason = candidate, 'VERIFIED'
+                        row, reason = _with_official_listing_date(candidate, item), 'VERIFIED'
                 except (ValueError, KeyError, TypeError):
                     pass
         results.append({'isin': item.isin, 'symbol': item.symbol, 'identity_status': reason, 'canonical': row, 'underlying_reference': item.underlying_reference})
@@ -370,6 +383,8 @@ async def _ensure_etf_history(repository, row, *, now, checkpoint, provider=None
     start_date = (now - timedelta(days=ETF_HISTORY_TARGET_DAYS)).date()
     listing_date = row.get('listingDate')
     listed = date.fromisoformat(str(listing_date)[:10]) if listing_date else None
+    if listed and listed > now.date():
+        listed = None  # an exchange listing cannot be in the future; ignore corrupt evidence rather than block history
     if listed:
         start_date = max(start_date, listed)  # never request sessions before the ETF was listed
     sessions = dict(completed_sessions('NSE', schedules, exceptions, start_date, now.date(), now))
@@ -393,6 +408,12 @@ async def _ensure_etf_history(repository, row, *, now, checkpoint, provider=None
         if len(present) < TRADING_SESSIONS_PER_YEAR + 1:
             return {'status': 'SUCCESS_EMPTY', 'provider': None, 'observations': 0,
                     'reason': 'HISTORICAL_COVERAGE_INSUFFICIENT'}
+        if listed and listed > (now - timedelta(days=ETF_HISTORY_TARGET_DAYS)).date():
+            # Everything since the verified listing date is stored, but the ETF is younger than the five-year
+            # target: report that precisely instead of COMPLETE (five years) or an unavailable-evidence outcome.
+            return {'status': 'SUCCESS_WITH_DATA', 'provider': None, 'observations': 0, 'windows_requested': 0,
+                    'coverage': 'COMPLETE_SINCE_VERIFIED_LISTING', 'listing_date': listed.isoformat(),
+                    'persisted_sessions': len(present), 'reason': 'ALL_SESSIONS_SINCE_LISTING_PRESENT'}
         return {'status': 'SUFFICIENT_EXISTING_HISTORY', 'provider': None, 'observations': 0}
     written = 0
     windows = []
@@ -460,6 +481,19 @@ async def _ensure_etf_history(repository, row, *, now, checkpoint, provider=None
             return {**result, 'observations': written, 'windows_requested': requested_windows}
     outcome = {**result, 'observations': written, 'status': 'SUCCESS_WITH_DATA' if written else 'SUCCESS_EMPTY',
                'windows_requested': requested_windows}
+    if (not written and present and result['status'] != 'TECHNICAL_FAILURE'
+            and all(window_end <= min(present) for _, window_end in windows)):
+        # Every requested window lay before the first stored session, ran without error and returned nothing, while
+        # at least a year of verified sessions is already stored (leading windows before the first provider session). Judge coverage on the stored sessions, never as "empty":
+        # five-year COMPLETE is not claimed, and 253 stored sessions only mean analytical readiness.
+        count = await persisted_sessions()
+        if count >= TRADING_SESSIONS_PER_YEAR + 1:
+            since_listing = (listed is not None and listed > (now - timedelta(days=ETF_HISTORY_TARGET_DAYS)).date()
+                             and min(present) <= listed + timedelta(days=14))
+            coverage = 'COMPLETE_SINCE_VERIFIED_LISTING' if since_listing else 'PARTIAL_OLDER_HISTORY_UNAVAILABLE'
+            return {**outcome, 'status': 'SUCCESS_WITH_DATA', 'coverage': coverage, 'persisted_sessions': count,
+                    'reason': 'NO_NEW_SESSIONS_RETURNED_STORED_SESSIONS_RETAINED',
+                    'listing_date': listed.isoformat() if listed else None}
     if written:
         # SUCCESS_WITH_DATA keeps its public meaning ("verified bars were stored"); `coverage` says whether the
         # stored history has usable depth. Fewer than one year of sessions is never complete.

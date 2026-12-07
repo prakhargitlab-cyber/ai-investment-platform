@@ -125,6 +125,8 @@ class EtfListing(ResearchBaseModel):
     name: str = Field(min_length=1)
     underlying_reference: str | None = None
     instrument_id: UUID | None = None
+    # Exchange listing date from the official NSE list (DateofListing). A trading lower bound only; never fund inception.
+    official_listing_date: date | None = None
     provenance: EtfProvenance
 
     @model_validator(mode="after")

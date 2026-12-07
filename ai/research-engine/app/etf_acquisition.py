@@ -31,11 +31,26 @@ NSE_ETF_LIST_HEADERS = {
 }
 
 
+def parse_official_listing_date(value):
+    """Parse the official list's DateofListing ('08-Jan-02'); None when absent or not an unambiguous date."""
+    from datetime import date, datetime
+    text = str(value or "").strip()
+    for pattern in ("%d-%b-%y", "%d-%b-%Y"):
+        try:
+            parsed = datetime.strptime(text, pattern).date()
+        except ValueError:
+            continue
+        # %y maps 00-68 to 2000-2068; an exchange listing can never be in the future.
+        return parsed.replace(year=parsed.year - 100) if parsed > date.today() else parsed
+    return None
+
+
 def parse_nse_etf_list(text: str, provenance: EtfProvenance, master_rows=()) -> list[EtfListing]:
     """Match the existing Java official-list headers and normalized-ISIN identity.
 
     Underlying is preserved verbatim: 'Gold', for example, is not necessarily
-    an index name. DateofListing is never treated as fund inception.
+    an index name. DateofListing is kept only as the exchange listing date (a trading
+    lower bound); it is never treated as fund inception.
     """
     if provenance.authority != EtfAuthority.OFFICIAL_EXCHANGE or provenance.provider != "NSE":
         raise ValueError("Official NSE provenance required")
@@ -49,7 +64,8 @@ def parse_nse_etf_list(text: str, provenance: EtfProvenance, master_rows=()) -> 
         isin = re.sub(r"\s+", "", row["ISINNumber"]).upper()
         symbol = row["Symbol"].strip().upper()
         listing = EtfListing(isin=isin, symbol=symbol, name=row["SecurityName"].strip(),
-            underlying_reference=(row.get("Underlying") or "").strip() or None, provenance=provenance)
+            underlying_reference=(row.get("Underlying") or "").strip() or None,
+            official_listing_date=parse_official_listing_date(row.get("DateofListing")), provenance=provenance)
         if isin in listings and listings[isin] != listing:
             raise ValueError("NSE_ETF_LIST_AMBIGUOUS_ISIN")
         listings[isin] = listing

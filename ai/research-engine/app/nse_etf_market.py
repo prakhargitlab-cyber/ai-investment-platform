@@ -14,8 +14,11 @@ from app.etf_evidence import EtfAuthority, EtfFact, EtfMetric, EtfNavObservation
 
 logger = logging.getLogger(__name__)
 
-MARKET_URL = "https://www.nseindia.com/api/NextApi/apiClient/marketWatchApi?functionName=getETFData&parent=all&child=all"
-META_URL = "https://www.nseindia.com/api/NextApi/apiClient/GetQuoteApi"
+# www.nseindia.com answers these two APIs with HTTP 301 to www.nseindia.in (observed from inside the engine on
+# 2026-12-07). The .in hosts were verified directly: HTTP 200 JSON, full field contract, and a TLS certificate issued
+# to National Stock Exchange of India Ltd. Redirects are still never followed; the host is pinned, not discovered.
+MARKET_URL = "https://www.nseindia.in/api/NextApi/apiClient/marketWatchApi?functionName=getETFData&parent=all&child=all"
+META_URL = "https://www.nseindia.in/api/NextApi/apiClient/GetQuoteApi"
 HEADERS = {"Accept": "application/json", "User-Agent": "Mozilla/5.0",
            "Referer": "https://www.nseindia.com/"}
 IST = timezone(timedelta(hours=5, minutes=30))

@@ -6,6 +6,12 @@ a research queue across objectives, not a claim of interchangeable exposures.
 from decimal import Decimal, InvalidOperation
 
 
+# Exact hosts accepted as official NSE market evidence. www.nseindia.in is where the NSE ETF market-watch API now
+# lives (www.nseindia.com redirects there); evidence already persisted from the .com hosts stays valid.
+NSE_OFFICIAL_MARKET_HOSTS = frozenset({'nseindia.com', 'www.nseindia.com', 'www.nseindia.in',
+                                       'nsearchives.nseindia.com', 'archives.nseindia.com'})
+
+
 REQUIRED_RECOMMENDATION_METRICS = ('expense_ratio', 'aum', 'tracking_error',
                                    'tracking_difference', 'bid_ask_spread')
 
@@ -152,7 +158,7 @@ def _entry_session_verified(key, price, volume, spread, nav, *, now, candidate, 
         for fact in market:
             p, md = fact.provenance, fact.provenance.source_metadata or {}
             url = urlsplit(p.source_url)
-            allowed_hosts = ({'nseindia.com', 'www.nseindia.com', 'nsearchives.nseindia.com', 'archives.nseindia.com'}
+            allowed_hosts = (NSE_OFFICIAL_MARKET_HOSTS
                              if p.provider == 'NSE' and p.authority == 'OFFICIAL_EXCHANGE' else
                              {'finance.yahoo.com', 'query1.finance.yahoo.com', 'query2.finance.yahoo.com'}
                              if p.provider in {'YAHOO_FINANCE', 'YAHOO_FINANCE_MCP'} else set())
@@ -162,7 +168,7 @@ def _entry_session_verified(key, price, volume, spread, nav, *, now, candidate, 
             venue = md.get('exchange') or md.get('mic')
             if not venue and p.provider == 'NSE' and p.authority == 'OFFICIAL_EXCHANGE':
                 host = urlsplit(p.source_url).hostname or ''
-                if host in {'nseindia.com', 'www.nseindia.com', 'nsearchives.nseindia.com', 'archives.nseindia.com'}:
+                if host in NSE_OFFICIAL_MARKET_HOSTS:
                     venue = 'NSE'
             venues.append({'XNSE': 'NSE', 'NSI': 'NSE'}.get(venue, venue))
         if set(venues) != {'NSE'}:

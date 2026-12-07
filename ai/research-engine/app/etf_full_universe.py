@@ -3,6 +3,7 @@
 No scheduler or universe mutation. Five is a batch size, never a coverage limit.
 """
 import functools
+import re
 import asyncio
 import hashlib
 import json
@@ -288,6 +289,43 @@ def _classify_historical_acquisition(onboard_row):
     return {'status': status, 'reason': reason, 'observations': observations}
 
 
+_SAFE_REASON = re.compile(r'^[A-Z][A-Z0-9_]{0,63}(?::[A-Z][A-Z0-9_]{0,63})?')
+
+
+def _safe_reason(reason):
+    """Keep only a fixed upper-case code (optionally CODE:SUBCODE); drop free text that may carry provider detail."""
+    found = _SAFE_REASON.match(str(reason or ''))
+    return found.group(0) if found else 'UNSPECIFIED'
+
+
+def classify_etf_evidence(acquisition, outcome):
+    """Separate the five evidence states without changing the existing VERIFIED/FAILED/INCOMPLETE outcome.
+
+    NOT_ACQUIRED: no acquisition result exists. ACQUISITION_FAILED: an attempt hit a technical failure.
+    EVIDENCE_INCOMPLETE: attempts ran but mandatory evidence is missing, unsupported or genuinely unavailable
+    (reasons name the requirement, never fabricated as success). VALID: ready for analysis.
+    """
+    if outcome == 'VERIFIED':
+        return 'VALID', []
+    if not acquisition:
+        return 'NOT_ACQUIRED', ['NO_ACQUISITION_RESULT']
+    failed = sorted({f"{a.get('metric') or 'UNKNOWN'}:{_safe_reason(a.get('reason'))}"
+                     for a in acquisition.get('attempts', []) if a.get('outcome') == 'TECHNICAL_FAILURE'})
+    if failed:
+        return 'ACQUISITION_FAILED', failed
+    blocked = sorted({f"{s.get('requirement')}:{s.get('status')}" for s in acquisition.get('readiness', [])
+                      if s.get('role') == 'MANDATORY' and s.get('applicability') == 'APPLICABLE'
+                      and str(s.get('status')) not in {'READY_FRESH', 'READY_STALE'}})
+    return 'EVIDENCE_INCOMPLETE', blocked or ['MANDATORY_EVIDENCE_NOT_READY']
+
+
+# Deterministic per-instrument, per-cycle ceiling on Yahoo history requests: the 5*366-day target at
+# 731-day windows needs ceil(1830/731) = 3, and retries are deferred to a later cycle (never in-loop).
+ETF_MAX_HISTORY_WINDOWS = 3
+# Exact reason emitted when Yahoo reports no data for a requested range (yfinance YFPricesMissingError).
+ETF_PROVIDER_NO_DATA_REASON = 'HISTORICAL_PRICE_PROVIDER_UNAVAILABLE:YFPricesMissingError'
+
+
 async def _ensure_etf_history(repository, row, *, now, checkpoint, provider=None, before_request=None):
     """Idempotent, incremental ETF history acquisition.
 
@@ -346,6 +384,18 @@ async def _ensure_etf_history(repository, row, *, now, checkpoint, provider=None
             window_end = min(gap_end, gap_start + timedelta(days=ETF_HISTORY_WINDOW_DAYS))
             windows.append((gap_start, window_end))
             gap_start = window_end
+    if len(windows) > ETF_MAX_HISTORY_WINDOWS:
+        # Isolated missing sessions (holidays absent from the stored calendar, no-trade days of illiquid ETFs)
+        # would each cost one request. Request the whole missing span in at most ETF_MAX_HISTORY_WINDOWS
+        # contiguous windows instead: Yahoo returns only the candles that exist, nothing is fabricated, and
+        # already-present sessions are rewritten with identical provider data by the idempotent upsert.
+        span_start, span_end = ranges[0][0], ranges[-1][1]
+        windows = []
+        while span_start < span_end:
+            window_end = min(span_end, span_start + timedelta(days=ETF_HISTORY_WINDOW_DAYS))
+            windows.append((span_start, window_end))
+            span_start = window_end
+    requested_windows = 0
     for start, end in reversed(windows):
         # The same persisted request ceiling covers Yahoo as well as NSE.
         if before_request is not None:
@@ -355,10 +405,20 @@ async def _ensure_etf_history(repository, row, *, now, checkpoint, provider=None
             start=datetime.combine(start, day_time.min, timezone.utc),
             end=datetime.combine(end, day_time.min, timezone.utc))
         written += result['observations']
+        requested_windows += 1
         if result['status'] == 'TECHNICAL_FAILURE':
-            return {**result, 'observations': written}
+            if written > 0 and result.get('reason') == ETF_PROVIDER_NO_DATA_REASON:
+                # Yahoo returned no data for an OLDER window after newer windows were stored. That is a recorded
+                # provider limitation (listing date is deliberately not inferred from it): keep the verified recent
+                # bars, stop requesting older windows, and report partial coverage instead of a failed instrument.
+                return {**result, 'status': 'SUCCESS_WITH_DATA', 'observations': written,
+                        'coverage': 'PARTIAL_OLDER_HISTORY_UNAVAILABLE', 'windows_requested': requested_windows,
+                        'unavailable_window': [start.isoformat(), end.isoformat()],
+                        'reason': 'PROVIDER_RETURNED_NO_DATA_FOR_OLDER_WINDOW'}
+            return {**result, 'observations': written, 'windows_requested': requested_windows}
     return {**result, 'observations': written,
-            'status': 'SUCCESS_WITH_DATA' if written else 'SUCCESS_EMPTY'}
+            'status': 'SUCCESS_WITH_DATA' if written else 'SUCCESS_EMPTY',
+            'windows_requested': requested_windows}
 
 
 async def _acquire_fund_identity(repository, selection, checkpoint, client, now, fetcher):
@@ -520,6 +580,12 @@ async def run_full_etf_cycle(repository, orchestrator, *, checkpoint, cycle_id, 
                     record['analysis'] = await repository._run_blocking_persistence(evaluate)
                     record['outcome'] = ('VERIFIED' if acquired.get(key, {}).get('status') == 'READY' else
                         'FAILED' if not acquired.get(key) or any(a['outcome'] == 'TECHNICAL_FAILURE' for a in acquired[key]['attempts']) else 'INCOMPLETE')
+                    klass, reasons = classify_etf_evidence(acquired.get(key), record['outcome'])
+                    record['evidence_classification'], record['evidence_reasons'] = klass, reasons
+                    summary = selection.setdefault('evidence_outcome_summary', {})
+                    for reason in reasons or ['-']:
+                        bucket = summary.setdefault(klass, {})
+                        bucket[reason] = int(bucket.get(reason, 0)) + 1
                 record = json.loads(json.dumps(record, default=str))
                 await checkpoint.finish('BASELINE', item['isin'], CandidateState.TERMINAL_OUTCOME,
                     disposition=record['outcome'], payload=record)

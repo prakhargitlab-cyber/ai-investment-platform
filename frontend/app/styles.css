@@ -3230,3 +3230,4 @@ tbody tr[class*="ownership-"] td {
 @media (max-width: 720px) {
   .etf-analysis-panels { grid-template-columns: 1fr; }
 }
+.radar-overall-unavailable { margin: 0.5rem 0; padding: 0.5rem 0.75rem; border-left: 4px solid currentColor; opacity: 0.85; }

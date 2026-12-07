@@ -92,6 +92,7 @@ export function RadarProgressPanel({
   counters,
   percent,
   progressLabel,
+  unavailableLabel,
   phase,
   acquisition,
   errorCode,
@@ -108,6 +109,8 @@ export function RadarProgressPanel({
   percent: number | null;
   /** Explicit stage-scoped progress label; never implies overall completion. */
   progressLabel?: string;
+  /** When set and `percent` is null, a plain-text state replaces the bar so activity cannot read as a percentage. */
+  unavailableLabel?: string;
   phase?: string;
   /** Durable full-universe scan counts, never the deep shortlist. */
   acquisition?: { scanned: number | null; total: number | null };
@@ -148,7 +151,12 @@ export function RadarProgressPanel({
           </div> : null}
         </section>
       ) : null}
-      {!terminal && !(radarType === "Equity" && acquisition && phase === "BASELINE") ? (
+      {!terminal && percent == null && unavailableLabel ? (
+        <p className="radar-overall-unavailable" data-testid="overall-progress-unavailable">
+          <strong>{unavailableLabel}</strong> - work is still running, but no authoritative overall percentage exists.
+        </p>
+      ) : null}
+      {!terminal && !(percent == null && unavailableLabel) && !(radarType === "Equity" && acquisition && phase === "BASELINE") ? (
         <div className={`bar-track${percent == null ? " bar-track-indeterminate" : ""}`} role="progressbar" aria-label={progressLabel ?? (radarType === "Equity" && phase === "DEEP" ? "Deep processing" : "Research phase progress")}
           aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent == null ? undefined : Math.min(Math.max(percent, 0), 100)}>
           <span style={percent == null ? undefined : { width: `${Math.min(Math.max(percent, 0), 100)}%` }} />

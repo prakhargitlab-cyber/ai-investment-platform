@@ -969,7 +969,9 @@ export function EtfPhaseProgressPanel({
       <h3>Research phases</h3>
       <p>
         Only recorded work is counted. Skipped, reused and failed work remain
-        separate; overall progress is unavailable.
+        separate; overall progress is unavailable. These counts describe
+        first-pass processing; readiness evaluation and scoring run only after
+        the earlier phases finish.
       </p>
       {typeof progress?.current_instrument_id === "string" &&
       progress.current_instrument_id ? (
@@ -1004,6 +1006,12 @@ export function EtfPhaseProgressPanel({
                       </div>
                     ))}
                   </dl>
+                  {phase === "HISTORY_ONBOARDING" ? (
+                    <p className="etf-history-note">
+                      Succeeded means history was stored. Failed and skipped
+                      instruments are not successfully onboarded.
+                    </p>
+                  ) : null}
                   <p>
                     Attempts including retries:{" "}
                     {finite(row?.attempt_count) ?? "Not recorded"} · Failed
@@ -1502,6 +1510,7 @@ export function EtfRadar({ roles = [] }: { roles?: string[] } = {}) {
                   ? "Overall cycle progress (unavailable)"
                   : "Overall cycle progress"
               }
+              unavailableLabel="Overall progress unavailable"
               errorCode={activeCycle.errorCode}
               pollError={activeCycle.pollError}
             />

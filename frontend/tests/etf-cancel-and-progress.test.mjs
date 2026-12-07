@@ -86,9 +86,9 @@ for (const [status, pattern] of [[401, /session has expired/], [403, /Only admin
 test("baseline 100% with onboarding incomplete never fills the overall bar", async t => {
   const f = await mount(t);
   const bars = f.tree.root.findAllByProps({ role: "progressbar" });
-  assert.ok(bars.length > 0);
   for (const bar of bars) assert.equal(bar.props["aria-valuenow"], undefined);
   const text = textOf(f.tree);
+  assert.match(text, /Overall progress unavailable/);
   assert.match(text, /Baseline: 367 \/ 367 processed \(100%\)/);
   assert.match(text, /Overall cycle progress: unavailable/);
   assert.doesNotMatch(text, /Overall cycle progress: 100|Baseline progress/);
@@ -107,4 +107,33 @@ test("a terminal failure shows its code and is not presented as completion", asy
   assert.match(text, /ETF_REQUEST_BUDGET_EXHAUSTED/);
   assert.match(text, /technical\s+failure/);
   assert.equal(f.tree.root.findAllByProps({ role: "progressbar" }).some(b => b.props["aria-valuenow"] === 100), false);
+});
+
+test("null overall progress shows the text state and no animated bar that could read as a percentage", async t => {
+  const f = await mount(t);
+  const unavailable = f.tree.root.findAllByProps({ "data-testid": "overall-progress-unavailable" });
+  assert.ok(unavailable.length > 0);
+  assert.match(textOf(f.tree), /Overall progress unavailable/);
+  const overallBars = f.tree.root.findAllByProps({ role: "progressbar" })
+    .filter(b => /Overall cycle progress/.test(String(b.props["aria-label"] ?? "")));
+  assert.equal(overallBars.length, 0);
+});
+
+test("an authoritative percentage replaces the unavailable text with a determinate bar", async t => {
+  const f = await mount(t, { status: { status: "RUNNING", authoritative_progress: { ...baselineDone, overall_percentage: 42 } } });
+  assert.equal(f.tree.root.findAllByProps({ "data-testid": "overall-progress-unavailable" }).length, 0);
+  assert.ok(f.tree.root.findAllByProps({ role: "progressbar" }).some(b => b.props["aria-valuenow"] === 42));
+});
+
+test("history zero-success state keeps failed and skipped separate and never calls them onboarding successes", async t => {
+  const phases = [
+    { phase: "IDENTITY_VALIDATION", number: 2, observed: true, unit: "INSTRUMENTS", total: 367, succeeded: 359, failed: 0, skipped: 8, reused: 0, pending: 0, remaining: 0, in_progress: 0, attempted: 359, attempt_count: 359, failed_attempts: 0 },
+    { phase: "HISTORY_ONBOARDING", number: 3, observed: true, unit: "INSTRUMENTS", total: 367, succeeded: 0, failed: 15, skipped: 12, reused: 0, pending: 340, remaining: 340, in_progress: 0, attempted: 15, attempt_count: 15, failed_attempts: 15 },
+  ];
+  const f = await mount(t, { status: { status: "RUNNING", authoritative_progress: baselineDone,
+    etf_phase_progress: { overall_percentage: null, current_phase: "HISTORY_ONBOARDING", phases } } });
+  const text = textOf(f.tree);
+  assert.match(text, /Succeeded means history was stored\. Failed and skipped\s+instruments are not successfully onboarded/);
+  assert.match(text, /first-pass processing/);
+  assert.doesNotMatch(text, /onboarding (complete|succeeded)/i);
 });

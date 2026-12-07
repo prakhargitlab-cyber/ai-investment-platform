@@ -14,6 +14,7 @@ import {
   normalizeEtfCycle,
   outcomePartition,
   researchStatusLabel,
+  analysisReady,
   verifiedEntry,
   type EtfCandidate,
   type EtfCycleResult,
@@ -329,11 +330,27 @@ function ReadinessEvidence({ item }: { item: EtfCandidate }) {
       </p>
       <dl className="etf-compact-stats">
         <div>
-          <dt>Mandatory readiness recorded</dt>
-          <dd>{readiness?.observed === true ? "Yes" : "Not recorded"}</dd>
+          <dt>Mandatory checks assessed</dt>
+          <dd>
+            {readiness?.observed !== true
+              ? "Not recorded"
+              : readiness.status === "READY"
+                ? "Yes — satisfied"
+                : "Yes — not satisfied"}
+          </dd>
         </div>
         <div>
-          <dt>Aligned entry evidence verified</dt>
+          <dt>Analysis-ready (identity, price, volume)</dt>
+          <dd>
+            {analysisReady(item) === null
+              ? "Not recorded"
+              : analysisReady(item)
+                ? "Yes"
+                : "No"}
+          </dd>
+        </div>
+        <div>
+          <dt>Verified entry (aligned price, volume, spread, NAV)</dt>
           <dd>
             {item.entry_inputs?.verified === true &&
             item.entry_inputs.current === true
@@ -1128,10 +1145,14 @@ export function EtfPhaseProgressPanel({
                   </dl>
                   {phase === "HISTORY_ONBOARDING" ? (
                     <p className="etf-history-note">
-                      Succeeded means complete history was stored. Partial means
-                      verified recent bars were stored but coverage is incomplete.
+                      Succeeded or reused means every expected session in a
+                      verified calendar is stored. Partial means verified bars
+                      were stored but coverage is not certified complete
+                      (older history unavailable, missing sessions, an
+                      unverified calendar, or fewer than one year of sessions).
                       Failed and skipped instruments are not successfully
-                      onboarded.
+                      onboarded: skipped means no verified bars or no verified
+                      identity.
                     </p>
                   ) : null}
                   <p>

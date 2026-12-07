@@ -45,6 +45,7 @@ def test_redirect_diagnostic_handles_relative_missing_and_malformed_locations():
     ("COMPLETE", "ACQUIRED"),
 ])
 def test_coverage_maps_to_distinct_candidate_status(coverage, expected):
-    row = {"disposition": "SUCCESS_WITH_DATA", "payload": {"coverage": coverage, "persisted_sessions": 300}}
+    row = {"disposition": "SUCCESS_WITH_DATA", "payload": {"coverage": coverage, "persisted_sessions": 300,
+           "calendar_verified": True, "analytical_sufficiency": "SUFFICIENT"}}
     result = _classify_historical_acquisition(row)
     assert result["status"] == expected and result["coverage"] == coverage and result["persisted_sessions"] == 300

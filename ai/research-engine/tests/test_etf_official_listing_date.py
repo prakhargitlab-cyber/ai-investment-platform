@@ -73,7 +73,7 @@ async def test_listing_clamp_removes_pre_listing_requests_same_fixture(etf_repo)
 
 
 @pytest.mark.asyncio
-async def test_stored_sessions_since_verified_listing_are_not_reported_as_empty_or_five_year_complete(etf_repo):
+async def test_stored_sessions_since_verified_listing_are_not_reported_as_empty_or_five_year_complete(etf_repo, verified_calendar):
     """The nine SUCCESS_EMPTY ETFs: verified bars stored since listing, nothing older exists."""
     listed = NOW.date() - timedelta(days=420)
     stored = sessions(etf_repo, listed, NOW.date())
@@ -106,7 +106,9 @@ async def test_shallow_stored_history_with_empty_windows_stays_success_empty(etf
     etf_repo.persistence.upsert_daily_market_bars([etf_bar(d, NOW) for d in recent])
     provider = SimpleNamespace(closes=AsyncMock(return_value=[]))
     result = await _ensure_etf_history(etf_repo, META, now=NOW, checkpoint=await checkpoint(etf_repo), provider=provider)
-    assert result["status"] == "SUCCESS_EMPTY" and len(recent) < 253  # below a year: no reclassification
+    # verified bars exist: acquisition is not "empty"; coverage is INSUFFICIENT_HISTORY and the missing sessions stay visible
+    assert result["status"] == "SUCCESS_WITH_DATA" and result["coverage"] == "INSUFFICIENT_HISTORY" and len(recent) < 253
+    assert result["analytical_sufficiency"] == "INSUFFICIENT" and result["missing_sessions"]["leading"] > 0
 
 
 @pytest.mark.asyncio
@@ -130,4 +132,7 @@ async def test_missing_recent_tail_with_empty_provider_is_not_reclassified(etf_r
     etf_repo.persistence.upsert_daily_market_bars([etf_bar(d, NOW) for d in days[:-1]])  # newest session absent
     provider = SimpleNamespace(closes=AsyncMock(return_value=[]))
     result = await _ensure_etf_history(etf_repo, META, now=NOW, checkpoint=await checkpoint(etf_repo), provider=provider)
-    assert result["status"] == "SUCCESS_EMPTY"
+    # false-SKIPPED fix: the provider has nothing for the missing session, but 400+ verified sessions are stored.
+    assert result["status"] == "SUCCESS_WITH_DATA" and result["coverage"] == "PARTIAL_SESSION_GAPS"
+    assert result["missing_sessions"]["trailing"] == 1 and days[-1].isoformat() in result["missing_sessions"]["sample"]
+    assert result["analytical_sufficiency"] == "SUFFICIENT" and result["reason"] == "NO_NEW_SESSIONS_RETURNED_STORED_SESSIONS_RETAINED"

@@ -41,7 +41,7 @@ def calls(provider):
 
 
 @pytest.mark.asyncio
-async def test_five_year_history_onboards_from_valid_fixture_within_window_bound(etf_repo):
+async def test_five_year_history_onboards_from_valid_fixture_within_window_bound(etf_repo, verified_calendar):
     cp = await checkpoint(etf_repo)
     provider = provider_serving(etf_repo)
     result = await _ensure_etf_history(etf_repo, META, now=NOW, checkpoint=cp, provider=provider)
@@ -123,7 +123,7 @@ async def test_transient_older_window_failure_after_recent_success_is_still_a_fa
 
 
 @pytest.mark.asyncio
-async def test_repeat_run_after_complete_history_makes_no_requests(etf_repo):
+async def test_repeat_run_after_complete_history_makes_no_requests(etf_repo, verified_calendar):
     cp = await checkpoint(etf_repo)
     first = provider_serving(etf_repo)
     await _ensure_etf_history(etf_repo, META, now=NOW, checkpoint=cp, provider=first)
@@ -166,11 +166,17 @@ async def test_partial_result_reports_persisted_sessions_and_keeps_bar_provenanc
 
 
 @pytest.mark.parametrize("payload,expected", [
-    ({"status": "SUCCESS_WITH_DATA", "coverage": "COMPLETE", "observations": 1300, "persisted_sessions": 1300}, "ACQUIRED"),
+    ({"status": "SUCCESS_WITH_DATA", "coverage": "COMPLETE", "observations": 1300, "persisted_sessions": 1300,
+      "calendar_verified": True, "analytical_sufficiency": "SUFFICIENT"}, "ACQUIRED"),
+    # a persisted COMPLETE from earlier code (no verified-calendar marker) is never authoritative
+    ({"status": "SUCCESS_WITH_DATA", "coverage": "COMPLETE", "observations": 1300, "persisted_sessions": 1300}, "PARTIAL_HISTORY"),
+    ({"status": "SUCCESS_WITH_DATA", "coverage": "PARTIAL_SESSION_GAPS", "observations": 0}, "PARTIAL_HISTORY"),
+    ({"status": "SUCCESS_WITH_DATA", "coverage": "PARTIAL_CALENDAR_UNVERIFIED", "observations": 0}, "PARTIAL_HISTORY"),
     ({"status": "SUCCESS_WITH_DATA", "coverage": "PARTIAL_OLDER_HISTORY_UNAVAILABLE", "observations": 400}, "PARTIAL_HISTORY"),
     ({"status": "SUCCESS_WITH_DATA", "coverage": "INSUFFICIENT_HISTORY", "observations": 40}, "INSUFFICIENT_TRADING_HISTORY"),
-    ({"status": "SUCCESS_WITH_DATA", "observations": 254}, "ACQUIRED"),  # legacy payload without coverage keeps its meaning
-    ({"status": "SUFFICIENT_EXISTING_HISTORY", "observations": 0}, "ACQUIRED"),
+    # legacy payloads without the verified coverage contract are never reinterpreted as certified
+    ({"status": "SUCCESS_WITH_DATA", "observations": 254}, "PARTIAL_HISTORY"),
+    ({"status": "SUFFICIENT_EXISTING_HISTORY", "observations": 0}, "PARTIAL_HISTORY"),
 ])
 def test_published_candidate_status_distinguishes_partial_from_acquired(payload, expected):
     from app.etf_full_universe import _classify_historical_acquisition
@@ -199,7 +205,10 @@ async def run_cycle_with(repo, result_payload, *, seed=None):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("payload,succeeded,partial", [
-    ({"status": "SUCCESS_WITH_DATA", "coverage": "COMPLETE", "observations": 1300}, 1, 0),
+    ({"status": "SUCCESS_WITH_DATA", "coverage": "COMPLETE", "observations": 1300,
+      "calendar_verified": True, "analytical_sufficiency": "SUFFICIENT"}, 1, 0),
+    ({"status": "SUCCESS_WITH_DATA", "coverage": "COMPLETE", "observations": 1300}, 0, 1),  # uncertified COMPLETE
+    ({"status": "SUCCESS_WITH_DATA", "coverage": "PARTIAL_SESSION_GAPS", "observations": 0}, 0, 1),
     ({"status": "SUCCESS_WITH_DATA", "coverage": "PARTIAL_OLDER_HISTORY_UNAVAILABLE", "observations": 400}, 0, 1),
     ({"status": "SUCCESS_WITH_DATA", "coverage": "INSUFFICIENT_HISTORY", "observations": 40}, 0, 1),
 ])
@@ -214,7 +223,8 @@ async def test_onboarding_counters_never_count_incomplete_coverage_as_succeeded(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("coverage,expect_partial,expect_reused", [
-    ("PARTIAL_OLDER_HISTORY_UNAVAILABLE", 1, 0), ("INSUFFICIENT_HISTORY", 1, 0), ("COMPLETE", 0, 1)])
+    ("PARTIAL_OLDER_HISTORY_UNAVAILABLE", 1, 0), ("INSUFFICIENT_HISTORY", 1, 0), ("PARTIAL_SESSION_GAPS", 1, 0),
+    ("COMPLETE", 1, 0)])  # a persisted COMPLETE without the verified-calendar marker is relabelled partial
 async def test_resumed_checkpoint_keeps_partial_label_and_makes_no_new_request(etf_repo, coverage, expect_partial, expect_reused):
     """ETF_ONBOARD already finished before the restart: the resumed pass must not re-request and must not relabel it."""
     import httpx

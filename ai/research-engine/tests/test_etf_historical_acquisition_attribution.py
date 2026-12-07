@@ -156,7 +156,9 @@ async def test_scenario9_successful_persisted_history_is_reread_before_final_sco
             history_acquirer=history_acquirer)
     saved = repo.persistence.etf_radar_cycle(cp.cycle_id)
     candidate = saved['candidates'][0]
-    assert candidate['historical_acquisition']['status'] == 'ACQUIRED'
+    # 254 calendar-day bars over a five-year target window: acquired and re-read, but never certified complete
+    # (this fixture used to read ACQUIRED from a write count alone -- the false-COMPLETE defect).
+    assert candidate['historical_acquisition']['status'] in ('INSUFFICIENT_TRADING_HISTORY', 'PARTIAL_HISTORY')
     assert candidate['historical_acquisition']['observations'] == 254
     # Prove the final evaluation pass actually re-read the freshly-persisted
     # bars (not stale/absent evidence): a return/volatility metric derived

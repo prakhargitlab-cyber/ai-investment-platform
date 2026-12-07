@@ -133,7 +133,7 @@ test("history zero-success state keeps failed and skipped separate and never cal
   const f = await mount(t, { status: { status: "RUNNING", authoritative_progress: baselineDone,
     etf_phase_progress: { overall_percentage: null, current_phase: "HISTORY_ONBOARDING", phases } } });
   const text = textOf(f.tree);
-  assert.match(text, /Succeeded means complete history was stored\..*Failed and skipped\s+instruments are not successfully onboarded/);
+  assert.match(text, /Succeeded or reused means every expected session in a verified calendar is stored\..*Failed and skipped\s+instruments are not successfully onboarded/);
   assert.match(text, /first-pass processing/);
   assert.doesNotMatch(text, /onboarding (complete|succeeded)/i);
   assert.doesNotMatch(text, /partialNot recorded/); // legacy rows without a partial counter hide that label
@@ -147,5 +147,5 @@ test("a partial history count is shown on its own and never added to succeeded",
   const text = textOf(f.tree);
   assert.match(text, /succeeded2/);
   assert.match(text, /partial3/);
-  assert.match(text, /Partial means\s+verified recent bars were stored but coverage is incomplete/);
+  assert.match(text, /Partial means\s+verified bars were stored but coverage is not certified complete/);
 });

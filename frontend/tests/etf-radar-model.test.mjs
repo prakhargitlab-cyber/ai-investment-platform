@@ -276,3 +276,32 @@ test("verified entry requires new readiness, aligned session gate and five unit-
   );
   assert.equal(m.verifiedEntry({ ...good, screening_metrics: {} }), false);
 });
+
+test("AVOID without complete fund evidence is labelled preliminary, not as a conclusion", () => {
+  const row = m.normalizeEtfCycle(
+    cycle([candidate({ disposition: "EVALUATED", recommendation: "AVOID" })]),
+  ).candidates[0];
+  assert.equal(m.completeFundEvidence(row), false);
+  assert.equal(
+    m.researchStatusLabel(row),
+    "Preliminary — avoid (fund evidence incomplete)",
+  );
+});
+
+test("analysisReady separates assessment recorded from analysis-ready", () => {
+  const base = { disposition: "EVALUATED", recommendation: "WATCH" };
+  const unrecorded = m.normalizeEtfCycle(cycle([candidate(base)])).candidates[0];
+  assert.equal(m.analysisReady({ ...unrecorded, research_readiness: undefined }), null);
+  const notReady = {
+    ...unrecorded,
+    research_readiness: { observed: true, status: "NOT_READY", summary: { ready_for_analysis: false } },
+  };
+  assert.equal(m.analysisReady(notReady), false);
+  assert.equal(m.verifiedEntry(notReady), false);
+  const ready = {
+    ...unrecorded,
+    research_readiness: { observed: true, status: "READY", summary: { ready_for_analysis: true } },
+  };
+  assert.equal(m.analysisReady(ready), true);
+  assert.equal(m.verifiedEntry(ready), false); // analysis-ready is not a verified entry
+});

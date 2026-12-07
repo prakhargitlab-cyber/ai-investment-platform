@@ -440,9 +440,20 @@ export function researchStatusLabel(c: EtfCandidate): string {
     return c.rank != null
       ? "Preliminary research opportunity"
       : "Preliminary, unranked";
+  // AVOID is a preliminary screening outcome, not investment advice: without the full fund evidence set
+  // (expense ratio, AUM, tracking, spread) it must not read as a conclusion.
+  if (c.recommendation === "AVOID" && !completeFundEvidence(c))
+    return "Preliminary — avoid (fund evidence incomplete)";
   return c.recommendation
     ? humanize(c.recommendation).toLowerCase()
     : "Evaluated — not recommended";
+}
+/** Identity, market price and trading volume are fresh: analysis can run. Not an entry or investment verdict. */
+export function analysisReady(c: EtfCandidate): boolean | null {
+  const readiness = c.research_readiness;
+  if (readiness?.observed !== true) return null;
+  const summary = readiness.summary;
+  return obj(summary) && summary.ready_for_analysis === true;
 }
 export function metricRaw(c: EtfCandidate, name: string): number | null {
   const m = c.screening_metrics?.[name];

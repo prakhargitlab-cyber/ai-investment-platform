@@ -29,10 +29,27 @@ class NseContractError(ValueError):
     """Safe, static provider validation code suitable for durable attempts."""
 
 
+#: Transport exception classes mapped to bounded upper-case codes. Order matters: subclasses first (a
+#: ConnectTimeout is a TimeoutException, not a ConnectError). Anything unlisted is NSE_UNCLASSIFIED_EXCEPTION;
+#: the Python class name is never persisted, because the durable-reason filter would truncate "ConnectError" to
+#: "C" and hide the cause.
+_TRANSPORT_FAILURE_CODES = (
+    (httpx.ConnectTimeout, "NSE_CONNECT_TIMEOUT"),
+    (httpx.ReadTimeout, "NSE_READ_TIMEOUT"),
+    (httpx.ConnectError, "NSE_CONNECT_ERROR"),
+    (httpx.RemoteProtocolError, "NSE_REMOTE_PROTOCOL_ERROR"),
+)
+
+
 def failure_code(exc):
     if isinstance(exc, httpx.HTTPStatusError):
         return f"NSE_HTTP_{exc.response.status_code}"
-    return str(exc) if isinstance(exc, NseContractError) else type(exc).__name__
+    if isinstance(exc, NseContractError):
+        return str(exc)
+    for exception_type, code in _TRANSPORT_FAILURE_CODES:
+        if isinstance(exc, exception_type):
+            return code
+    return "NSE_UNCLASSIFIED_EXCEPTION"
 
 
 def nse_date(value):

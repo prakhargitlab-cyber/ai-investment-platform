@@ -38,7 +38,7 @@ def no_data_provider():
 
 
 @pytest.mark.asyncio
-async def test_bars_fetched_during_the_call_count_toward_coverage_after_fix(etf_repo, monkeypatch):
+async def test_bars_fetched_during_the_call_count_toward_coverage_after_fix(etf_repo, monkeypatch, verified_calendar):
     monkeypatch.setattr(universe, "_history_recount_clock", lambda call_start: FETCHED_AT + timedelta(hours=1))
     provider = serving(etf_repo)
     result = await _ensure_etf_history(etf_repo, META, now=NOW, checkpoint=await checkpoint(etf_repo), provider=provider)
@@ -77,7 +77,9 @@ async def test_no_data_before_first_verified_stored_bar_is_partial_and_keeps_bar
     provider = no_data_provider()
     result = await _ensure_etf_history(etf_repo, META, now=NOW, checkpoint=await checkpoint(etf_repo), provider=provider)
     after = etf_repo.persistence.load_daily_market_bars({UUID(META["globalInstrumentId"])})
-    assert result["status"] == "SUCCESS_WITH_DATA" and result["coverage"] == "PARTIAL_OLDER_HISTORY_UNAVAILABLE"
+    # fewer than 253 verified sessions: INSUFFICIENT_HISTORY, with the unavailable leading sessions still visible
+    assert result["status"] == "SUCCESS_WITH_DATA" and result["coverage"] == "INSUFFICIENT_HISTORY"
+    assert result["reason"] == "PROVIDER_RETURNED_NO_DATA_FOR_OLDER_WINDOW" and result["missing_sessions"]["leading"] > 0
     assert result["persisted_sessions"] == len(recent) < 253  # analytical readiness is reported, not implied
     assert result["observations"] == 0 and result["windows_requested"] == provider.closes.await_count == 1
     assert len(after) == len(before)  # nothing invented, nothing removed

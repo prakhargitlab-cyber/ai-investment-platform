@@ -117,3 +117,13 @@ def _isolate_app_logger_configuration():
     yield
     app_logger.setLevel(original_level)
     app_logger.propagate = original_propagate
+
+
+@pytest.fixture
+def verified_calendar(monkeypatch):
+    """Opt-in: treat every NSE calendar year as verified so COMPLETE coverage is reachable in a fixture.
+
+    Production keeps ``VERIFIED_CALENDAR_YEARS`` empty (nothing is certified until a reviewed change adds a year).
+    """
+    import app.etf_history_coverage as coverage_policy
+    monkeypatch.setattr(coverage_policy, "VERIFIED_CALENDAR_YEARS", frozenset(range(2000, 2100)))

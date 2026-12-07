@@ -249,6 +249,21 @@ class BudgetClient:
             return response
 
 
+def _history_certified(payload):
+    """True only for a fully verified history payload; anything else is NOT certified.
+
+    Qualifying requires ALL of: a dict payload; a string `coverage` of COMPLETE or COMPLETE_SINCE_VERIFIED_LISTING;
+    `calendar_verified` exactly True; and `analytical_sufficiency` exactly SUFFICIENT. A missing, malformed or
+    legacy payload (including an injected acquirer's bare success dict) is never reinterpreted as certified.
+    """
+    if not isinstance(payload, dict):
+        return False
+    coverage = payload.get('coverage')
+    return (isinstance(coverage, str) and coverage in ('COMPLETE', 'COMPLETE_SINCE_VERIFIED_LISTING')
+            and payload.get('calendar_verified') is True
+            and payload.get('analytical_sufficiency') == 'SUFFICIENT')
+
+
 def _classify_historical_acquisition(onboard_row):
     """Translate a persisted ETF_ONBOARD checkpoint row into a truthful,
     additive diagnostic for the published candidate -- never into a change
@@ -275,19 +290,24 @@ def _classify_historical_acquisition(onboard_row):
     """
     if onboard_row is None:
         return {'status': 'NOT_ATTEMPTED', 'reason': None, 'observations': None}
-    payload = onboard_row.get('payload') or {}
+    payload = onboard_row.get('payload')
+    payload = payload if isinstance(payload, dict) else {}
     disposition = onboard_row.get('disposition')
     reason = payload.get('reason') or onboard_row.get('failure_reason')
     observations = payload.get('observations')
     coverage = payload.get('coverage')
-    if disposition == 'SUCCESS_WITH_DATA' and coverage == 'PARTIAL_OLDER_HISTORY_UNAVAILABLE':
-        status = 'PARTIAL_HISTORY'  # verified recent bars stored; older history unavailable from the provider
-    elif disposition == 'SUCCESS_WITH_DATA' and coverage == 'INSUFFICIENT_HISTORY':
-        status = 'INSUFFICIENT_TRADING_HISTORY'
-    elif disposition == 'SUCCESS_WITH_DATA' and coverage == 'COMPLETE_SINCE_VERIFIED_LISTING':
-        status = 'COMPLETE_SINCE_LISTING'  # everything since a verified listing date; the ETF is under five years old
-    elif disposition in ('SUCCESS_WITH_DATA', 'SUFFICIENT_EXISTING_HISTORY'):
-        status = 'ACQUIRED'
+    if disposition in ('SUCCESS_WITH_DATA', 'SUFFICIENT_EXISTING_HISTORY'):
+        # Acquisition succeeded; the history status comes ONLY from the verified coverage contract. ACQUIRED and
+        # COMPLETE_SINCE_LISTING require a certified payload; a missing, malformed or legacy payload is partial.
+        if _history_certified(payload):
+            status = 'ACQUIRED' if coverage == 'COMPLETE' else 'COMPLETE_SINCE_LISTING'
+        elif coverage == 'INSUFFICIENT_HISTORY' or (
+                coverage == 'COMPLETE_SINCE_VERIFIED_LISTING' and payload.get('calendar_verified') is True
+                and payload.get('analytical_sufficiency') == 'INSUFFICIENT'):
+            status = 'INSUFFICIENT_TRADING_HISTORY'
+        else:
+            status = 'PARTIAL_HISTORY'
+            reason = reason or 'HISTORICAL_COVERAGE_NOT_VERIFIED'
     elif disposition == 'SUCCESS_EMPTY':
         status = 'INSUFFICIENT_TRADING_HISTORY'
     elif disposition == 'TECHNICAL_FAILURE' and str(reason or '').startswith(
@@ -309,6 +329,9 @@ def _classify_historical_acquisition(onboard_row):
     result = {'status': status, 'reason': reason, 'observations': observations}
     if coverage is not None:
         result.update(coverage=coverage, persisted_sessions=payload.get('persisted_sessions'))
+        for extra in ('analytical_sufficiency', 'calendar_verified', 'missing_sessions', 'expected_sessions'):
+            if extra in payload:
+                result[extra] = payload[extra]
     return result
 
 
@@ -360,7 +383,8 @@ def _history_recount_clock(call_start):
     return max(call_start, datetime.now(timezone.utc))
 
 
-async def _ensure_etf_history(repository, row, *, now, checkpoint, provider=None, before_request=None):
+async def _ensure_etf_history(repository, row, *, now, checkpoint, provider=None, before_request=None,
+                              assess_only=False):
     """Idempotent, incremental ETF history acquisition.
 
     Reuse completed sessions and fetch only missing ranges. The longest
@@ -390,14 +414,24 @@ async def _ensure_etf_history(repository, row, *, now, checkpoint, provider=None
     if listed:
         start_date = max(start_date, listed)  # never request sessions before the ETF was listed
     sessions = dict(completed_sessions('NSE', schedules, exceptions, start_date, now.date(), now))
+    # Coverage is always judged against the FULL target window (never the request-narrowed range below).
+    from app.etf_history_coverage import assess_history_coverage
+    import app.etf_history_coverage as coverage_policy
+    coverage_window_start = start_date
+    coverage_target_start = (now - timedelta(days=ETF_HISTORY_TARGET_DAYS)).date()
+
+    def assess(stored_dates):
+        return assess_history_coverage(expected=sessions, present=stored_dates, window_start=coverage_window_start,
+            as_of=now.date(), target_start=coverage_target_start, listing_date=listed,
+            min_sessions=TRADING_SESSIONS_PER_YEAR + 1, verified_years=coverage_policy.VERIFIED_CALENDAR_YEARS)
     symbol = row['primarySymbol']
-    def valid_present(stored):
+    def valid_present(stored, upper=now):
         return {b.trading_date for b in stored
                 if b.global_instrument_id == key and b.currency == 'INR' and b.source_mode == 'REAL'
                 and b.provider in {'NSE', 'YAHOO_FINANCE', 'YAHOO_FINANCE_MCP'}
                 and b.provider_symbol in {symbol, symbol + '.NS'} and b.source_url
                 and b.close is not None and b.close.is_finite() and b.close > 0
-                and b.trading_date in sessions and sessions[b.trading_date] <= b.retrieved_at <= now}
+                and b.trading_date in sessions and sessions[b.trading_date] <= b.retrieved_at <= upper}
 
     present = valid_present(bars)
     # A leading gap is not re-requested every cycle: without a known listing date the first stored session is the
@@ -406,17 +440,21 @@ async def _ensure_etf_history(repository, row, *, now, checkpoint, provider=None
         start_date = max(start_date, min(present))
     ranges = missing_history_ranges(present, market='NSE', schedules=schedules,
         exceptions=exceptions, start=start_date, as_of=now)
-    if not ranges:
-        if len(present) < TRADING_SESSIONS_PER_YEAR + 1:
+    if assess_only or not ranges:
+        # assess_only revalidates persisted history without any provider request (reuse paths).
+        if not present:
             return {'status': 'SUCCESS_EMPTY', 'provider': None, 'observations': 0,
                     'reason': 'HISTORICAL_COVERAGE_INSUFFICIENT'}
-        if listed and listed > (now - timedelta(days=ETF_HISTORY_TARGET_DAYS)).date():
-            # Everything since the verified listing date is stored, but the ETF is younger than the five-year
-            # target: report that precisely instead of COMPLETE (five years) or an unavailable-evidence outcome.
-            return {'status': 'SUCCESS_WITH_DATA', 'provider': None, 'observations': 0, 'windows_requested': 0,
-                    'coverage': 'COMPLETE_SINCE_VERIFIED_LISTING', 'listing_date': listed.isoformat(),
-                    'persisted_sessions': len(present), 'reason': 'ALL_SESSIONS_SINCE_LISTING_PRESENT'}
-        return {'status': 'SUFFICIENT_EXISTING_HISTORY', 'provider': None, 'observations': 0}
+        # Every expected session is stored. That is complete ONLY when the calendar is verified (never inferred
+        # from a session count or a first-bar tolerance); 253 sessions is analytical sufficiency, a separate fact.
+        assessment = assess(present)
+        base = {'provider': None, 'observations': 0, 'windows_requested': 0, 'persisted_sessions': len(present),
+                **assessment.to_payload(), 'listing_date': listed.isoformat() if listed else None}
+        if assessment.coverage == 'COMPLETE' and assessment.analytical_sufficiency == 'SUFFICIENT':
+            return {**base, 'status': 'SUFFICIENT_EXISTING_HISTORY'}
+        return {**base, 'status': 'SUCCESS_WITH_DATA', 'reason': (
+            'ALL_SESSIONS_SINCE_LISTING_PRESENT' if assessment.coverage == 'COMPLETE_SINCE_VERIFIED_LISTING'
+            else 'STORED_SESSIONS_NOT_CERTIFIED_COMPLETE')}
     written = 0
     windows = []
     if provider is None:
@@ -449,6 +487,10 @@ async def _ensure_etf_history(repository, row, *, now, checkpoint, provider=None
         # Same selection the scorer uses for history_observations, so coverage and scoring cannot disagree.
         from app.etf_history_selection import select_etf_history_bars
         return len(select_etf_history_bars(stored, key, now=_history_recount_clock(now))[0])
+    async def assessed():
+        reloaded = (await repository._run_blocking_persistence(existing_history))[0]
+        return assess(valid_present(reloaded, _history_recount_clock(now))).to_payload()
+
     for start, end in reversed(windows):
         # The same persisted request ceiling covers Yahoo as well as NSE.
         if before_request is not None:
@@ -460,49 +502,29 @@ async def _ensure_etf_history(repository, row, *, now, checkpoint, provider=None
         written += result['observations']
         requested_windows += 1
         if result['status'] == 'TECHNICAL_FAILURE':
-            if written > 0 and result.get('reason') == ETF_PROVIDER_NO_DATA_REASON:
-                # Yahoo returned no data for an OLDER window after newer windows were stored. That is a recorded
-                # provider limitation (listing date is deliberately not inferred from it): keep the verified recent
-                # bars, stop requesting older windows, and report partial coverage instead of a failed instrument.
+            no_older_data = result.get('reason') == ETF_PROVIDER_NO_DATA_REASON and (
+                written > 0 or (present and end <= min(present)))
+            if no_older_data and (written > 0 or await persisted_sessions() > 0):
+                # Yahoo returned no data for an OLDER window while verified bars exist (stored now or earlier):
+                # a recorded provider limitation (listing date is deliberately not inferred from it). Verified bars
+                # stay, older requests stop, and the coverage fields report exactly which sessions are missing.
                 return {**result, 'status': 'SUCCESS_WITH_DATA', 'observations': written,
-                        'coverage': 'PARTIAL_OLDER_HISTORY_UNAVAILABLE', 'windows_requested': requested_windows,
+                        'windows_requested': requested_windows,
                         'unavailable_window': [start.isoformat(), end.isoformat()],
                         'reason': 'PROVIDER_RETURNED_NO_DATA_FOR_OLDER_WINDOW',
-                        'persisted_sessions': await persisted_sessions()}
-            if written == 0 and present and result.get('reason') == ETF_PROVIDER_NO_DATA_REASON and end <= min(present):
-                # The window that returned no data lies wholly before the first verified stored session (the
-                # missing range is requested recent-first, so nothing newer is missing). Verified bars from
-                # earlier cycles stay; the provider has nothing older. Still PARTIAL, never COMPLETE, and the
-                # persisted session count is reported so analytical readiness (253) stays separate.
-                count = await persisted_sessions()
-                if count > 0:
-                    return {**result, 'status': 'SUCCESS_WITH_DATA', 'observations': 0,
-                            'coverage': 'PARTIAL_OLDER_HISTORY_UNAVAILABLE', 'windows_requested': requested_windows,
-                            'unavailable_window': [start.isoformat(), end.isoformat()],
-                            'reason': 'PROVIDER_RETURNED_NO_DATA_FOR_OLDER_WINDOW', 'persisted_sessions': count}
+                        'persisted_sessions': await persisted_sessions(), **await assessed()}
             return {**result, 'observations': written, 'windows_requested': requested_windows}
-    outcome = {**result, 'observations': written, 'status': 'SUCCESS_WITH_DATA' if written else 'SUCCESS_EMPTY',
-               'windows_requested': requested_windows}
-    if (not written and present and result['status'] != 'TECHNICAL_FAILURE'
-            and all(window_end <= min(present) for _, window_end in windows)):
-        # Every requested window lay before the first stored session, ran without error and returned nothing, while
-        # at least a year of verified sessions is already stored (leading windows before the first provider session). Judge coverage on the stored sessions, never as "empty":
-        # five-year COMPLETE is not claimed, and 253 stored sessions only mean analytical readiness.
-        count = await persisted_sessions()
-        if count >= TRADING_SESSIONS_PER_YEAR + 1:
-            since_listing = (listed is not None and listed > (now - timedelta(days=ETF_HISTORY_TARGET_DAYS)).date()
-                             and min(present) <= listed + timedelta(days=14))
-            coverage = 'COMPLETE_SINCE_VERIFIED_LISTING' if since_listing else 'PARTIAL_OLDER_HISTORY_UNAVAILABLE'
-            return {**outcome, 'status': 'SUCCESS_WITH_DATA', 'coverage': coverage, 'persisted_sessions': count,
-                    'reason': 'NO_NEW_SESSIONS_RETURNED_STORED_SESSIONS_RETAINED',
-                    'listing_date': listed.isoformat() if listed else None}
-    if written:
-        # SUCCESS_WITH_DATA keeps its public meaning ("verified bars were stored"); `coverage` says whether the
-        # stored history has usable depth. Fewer than one year of sessions is never complete.
-        count = await persisted_sessions()
-        outcome.update(persisted_sessions=count, coverage=(
-            'COMPLETE' if count >= TRADING_SESSIONS_PER_YEAR + 1 else 'INSUFFICIENT_HISTORY'))
-    return outcome
+    outcome = {**result, 'observations': written, 'windows_requested': requested_windows}
+    reloaded = (await repository._run_blocking_persistence(existing_history))[0]
+    stored_now = valid_present(reloaded, _history_recount_clock(now))
+    if not written and not stored_now:
+        return {**outcome, 'status': 'SUCCESS_EMPTY'}  # nothing verified is stored: genuinely empty
+    # Verified bars exist (stored now or earlier). Acquisition succeeded; coverage is judged separately and is
+    # never COMPLETE from a write count, a session count or a first-bar tolerance. Missing sessions stay visible.
+    extra = {'persisted_sessions': await persisted_sessions(), 'listing_date': listed.isoformat() if listed else None}
+    if not written:
+        extra['reason'] = 'NO_NEW_SESSIONS_RETURNED_STORED_SESSIONS_RETAINED'
+    return {**outcome, 'status': 'SUCCESS_WITH_DATA', **assess(stored_now).to_payload(), **extra}
 
 
 async def _acquire_fund_identity(repository, selection, checkpoint, client, now, fetcher):
@@ -692,10 +714,24 @@ async def run_full_etf_cycle(repository, orchestrator, *, checkpoint, cycle_id, 
             previous = checkpoint.restorable('ETF_ONBOARD', item['isin'])
             if not item['canonical'] or previous:
                 prior = (previous or {}).get('payload') or {}
-                partial_prior = bool(previous) and prior.get('status') == 'SUCCESS_WITH_DATA' and \
-                    prior.get('coverage', 'COMPLETE') != 'COMPLETE'
+                revalidated_empty = False
+                partial_prior = bool(previous) and prior.get('status') in (
+                    'SUCCESS_WITH_DATA', 'SUFFICIENT_EXISTING_HISTORY') and not _history_certified(prior)
+                if (previous and item['canonical'] and history_acquirer is None and not partial_prior
+                        and prior.get('status') in ('SUCCESS_WITH_DATA', 'SUFFICIENT_EXISTING_HISTORY')):
+                    # A persisted COMPLETE is never authoritative: recompute coverage from stored bars (no provider
+                    # request) and demote the in-memory restored outcome when it no longer certifies.
+                    fresh = await _ensure_etf_history(repository, item['canonical'], now=now(), checkpoint=checkpoint,
+                                                      assess_only=True)
+                    if fresh['status'] in ('SUCCESS_WITH_DATA', 'SUCCESS_EMPTY') or not _history_certified(fresh):
+                        # replace, never merge: stale COMPLETE fields must not survive the recomputation
+                        previous['payload'] = {**fresh, 'revalidated': True}
+                        previous['disposition'] = fresh['status']
+                        partial_prior = fresh['status'] == 'SUCCESS_WITH_DATA'
+                        revalidated_empty = fresh['status'] == 'SUCCESS_EMPTY'
                 await record_etf_phase(checkpoint, selection, 'HISTORY_ONBOARDING',
-                    events=[(item['isin'], 'PARTIAL' if partial_prior else 'REUSED' if previous else 'SKIPPED')])
+                    events=[(item['isin'], 'PARTIAL' if partial_prior else 'REUSED'
+                             if previous and not revalidated_empty else 'SKIPPED')])
                 continue
             owned = await checkpoint.run()
             if not owned or owned['status'] != 'RUNNING' or owned.get('owner_id') != checkpoint.owner_id:
@@ -716,8 +752,8 @@ async def run_full_etf_cycle(repository, orchestrator, *, checkpoint, cycle_id, 
                 disposition=history_result['status'], payload=history_result)
             # SUCCEEDED means complete usable history only; stored-but-partial or too-shallow history is PARTIAL.
             # A missing `coverage` key (injected/legacy acquirer) keeps the previous SUCCEEDED meaning.
-            history_event = ('PARTIAL' if history_result['status'] == 'SUCCESS_WITH_DATA'
-                             and history_result.get('coverage', 'COMPLETE') != 'COMPLETE' else
+            history_event = ('PARTIAL' if history_result['status'] in ('SUCCESS_WITH_DATA', 'SUFFICIENT_EXISTING_HISTORY')
+                             and not _history_certified(history_result) else
                              {'SUCCESS_WITH_DATA': 'SUCCEEDED', 'SUFFICIENT_EXISTING_HISTORY': 'REUSED',
                               'SUCCESS_EMPTY': 'SKIPPED'}.get(history_result['status'], 'FAILED'))
             await record_etf_phase(checkpoint, selection, 'HISTORY_ONBOARDING', events=[(item['isin'], history_event)])

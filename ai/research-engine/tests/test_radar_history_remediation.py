@@ -103,12 +103,16 @@ async def test_etf_reuses_sessions_but_200_closes_do_not_satisfy_year_history(et
     result = await _ensure_etf_history(etf_repo, META, now=NOW, checkpoint=cp,
                                       provider=provider, before_request=reserve)
     if count == 253 and not missing_tail:
-        # 253 closes satisfy the one-year metric need and no earlier data is re-requested (leading gap tolerated).
-        assert result["status"] == "SUFFICIENT_EXISTING_HISTORY"
+        # 253 closes satisfy the one-year metric need and no earlier data is re-requested, but 253 sessions are
+        # analytical sufficiency only: the unverified leading gap keeps coverage partial, never COMPLETE.
+        assert result["status"] == "SUCCESS_WITH_DATA" and result["coverage"] == "PARTIAL_OLDER_HISTORY_UNAVAILABLE"
+        assert result["analytical_sufficiency"] == "SUFFICIENT" and result["missing_sessions"]["leading"] > 0
         provider.closes.assert_not_called()
         reserve.assert_not_called()
     else:
-        assert result["status"] == "SUCCESS_EMPTY"
+        # verified bars exist: not SKIPPED/empty. 200 closes are INSUFFICIENT_HISTORY; 253 with a missing tail are gapped.
+        assert result["status"] == "SUCCESS_WITH_DATA"
+        assert result["coverage"] == ("INSUFFICIENT_HISTORY" if count == 200 else "PARTIAL_SESSION_GAPS")
         requests = [(c.kwargs["start"].date(), c.kwargs["end"].date()) for c in provider.closes.await_args_list]
         assert provider.closes.await_count == reserve.await_count == len(requests) >= 1
         assert all((end - start).days <= ETF_HISTORY_WINDOW_DAYS for start, end in requests)

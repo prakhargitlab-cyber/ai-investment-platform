@@ -45,7 +45,10 @@ async def test_unavailable_prefix_is_not_requested_again_once_earliest_data_is_s
     etf_repo.persistence.upsert_daily_market_bars([etf_bar(d, NOW) for d in present])
     provider = SimpleNamespace(closes=AsyncMock(return_value=[]))
     result = await _ensure_etf_history(etf_repo, META, now=NOW, checkpoint=cp, provider=provider)
-    assert result["status"] == "SUFFICIENT_EXISTING_HISTORY" and provider.closes.await_count == 0
+    # no re-request (provider has nothing older), but 700 sessions with an unverified leading gap are never COMPLETE
+    assert result["status"] == "SUCCESS_WITH_DATA" and provider.closes.await_count == 0
+    assert result["coverage"] == "PARTIAL_OLDER_HISTORY_UNAVAILABLE" and result["analytical_sufficiency"] == "SUFFICIENT"
+    assert result["missing_sessions"]["leading"] > 0
 
 @pytest.mark.asyncio
 async def test_recent_history_survives_older_provider_failure(etf_repo, monkeypatch):

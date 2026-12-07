@@ -334,6 +334,17 @@ ETF_MAX_HISTORY_WINDOWS = 3
 ETF_PROVIDER_NO_DATA_REASON = 'HISTORICAL_PRICE_PROVIDER_UNAVAILABLE:YFPricesMissingError'
 
 
+def _history_recount_clock(call_start):
+    """Clock for the post-fetch coverage recount.
+
+    Bars fetched during this call are stamped with the wall clock at fetch time, which is later than the
+    call-start `now`. Judging them against call-start `now` rejects every one as FUTURE_HISTORY, so coverage
+    would read 0 and disagree with the scorer, which runs later. Never earlier than call start.
+    """
+    from datetime import datetime, timezone
+    return max(call_start, datetime.now(timezone.utc))
+
+
 async def _ensure_etf_history(repository, row, *, now, checkpoint, provider=None, before_request=None):
     """Idempotent, incremental ETF history acquisition.
 
@@ -414,7 +425,7 @@ async def _ensure_etf_history(repository, row, *, now, checkpoint, provider=None
         stored = await repository._run_blocking_persistence(lambda: repository.persistence.load_daily_market_bars({key}))
         # Same selection the scorer uses for history_observations, so coverage and scoring cannot disagree.
         from app.etf_history_selection import select_etf_history_bars
-        return len(select_etf_history_bars(stored, key, now=now)[0])
+        return len(select_etf_history_bars(stored, key, now=_history_recount_clock(now))[0])
     for start, end in reversed(windows):
         # The same persisted request ceiling covers Yahoo as well as NSE.
         if before_request is not None:
@@ -435,6 +446,17 @@ async def _ensure_etf_history(repository, row, *, now, checkpoint, provider=None
                         'unavailable_window': [start.isoformat(), end.isoformat()],
                         'reason': 'PROVIDER_RETURNED_NO_DATA_FOR_OLDER_WINDOW',
                         'persisted_sessions': await persisted_sessions()}
+            if written == 0 and present and result.get('reason') == ETF_PROVIDER_NO_DATA_REASON and end <= min(present):
+                # The window that returned no data lies wholly before the first verified stored session (the
+                # missing range is requested recent-first, so nothing newer is missing). Verified bars from
+                # earlier cycles stay; the provider has nothing older. Still PARTIAL, never COMPLETE, and the
+                # persisted session count is reported so analytical readiness (253) stays separate.
+                count = await persisted_sessions()
+                if count > 0:
+                    return {**result, 'status': 'SUCCESS_WITH_DATA', 'observations': 0,
+                            'coverage': 'PARTIAL_OLDER_HISTORY_UNAVAILABLE', 'windows_requested': requested_windows,
+                            'unavailable_window': [start.isoformat(), end.isoformat()],
+                            'reason': 'PROVIDER_RETURNED_NO_DATA_FOR_OLDER_WINDOW', 'persisted_sessions': count}
             return {**result, 'observations': written, 'windows_requested': requested_windows}
     outcome = {**result, 'observations': written, 'status': 'SUCCESS_WITH_DATA' if written else 'SUCCESS_EMPTY',
                'windows_requested': requested_windows}

@@ -52,9 +52,24 @@ def numeric(value, *, positive=False, integer=False):
     return number
 
 
+def redirect_diagnostic(response):
+    """Secret-free description of a redirect: status plus Location host and path only (no query, userinfo or cookies)."""
+    from urllib.parse import urlsplit
+    try:
+        parts = urlsplit(response.headers.get("location", ""))
+        host = parts.hostname or "RELATIVE"
+        path = (parts.path or "/")[:120]
+    except ValueError:
+        host, path = "UNPARSEABLE", ""
+    return {"status": response.status_code, "location_host": host, "location_path": path}
+
+
 async def get_json(client, url, *, params=None):
     # One attempt, fixed official host, no redirect; outer API serializes batches.
     response = await client.get(url, params=params, headers=HEADERS, timeout=15, follow_redirects=False)
+    if 300 <= response.status_code < 400:
+        # Never followed; recorded so the destination can be verified before any endpoint change.
+        logger.warning("nse_redirect_observed %s", redirect_diagnostic(response))
     response.raise_for_status()
     if len(response.content) > 3_000_000:
         raise NseContractError("NSE_RESPONSE_TOO_LARGE")

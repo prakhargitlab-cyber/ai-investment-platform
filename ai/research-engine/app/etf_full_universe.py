@@ -284,6 +284,8 @@ def _classify_historical_acquisition(onboard_row):
         status = 'PARTIAL_HISTORY'  # verified recent bars stored; older history unavailable from the provider
     elif disposition == 'SUCCESS_WITH_DATA' and coverage == 'INSUFFICIENT_HISTORY':
         status = 'INSUFFICIENT_TRADING_HISTORY'
+    elif disposition == 'SUCCESS_WITH_DATA' and coverage == 'COMPLETE_SINCE_VERIFIED_LISTING':
+        status = 'COMPLETE_SINCE_LISTING'  # everything since a verified listing date; the ETF is under five years old
     elif disposition in ('SUCCESS_WITH_DATA', 'SUFFICIENT_EXISTING_HISTORY'):
         status = 'ACQUIRED'
     elif disposition == 'SUCCESS_EMPTY':
